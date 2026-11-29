@@ -876,3 +876,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-11-29): every Bash write target, and the agent cannot tune the gate
+
+From `docs/RESEARCH-2026-11-29.md` (2611.19764, 2611.29916, 2611.34215). `bash_classifier.operand_writes` reads
+every operand of `rm`/`unlink`/`rmdir`/`git rm`/`mv`/`git mv`, the destination of `cp`/`install`/`rsync`/`ln`,
+the files of `sed -i`/`perl -i`, the operands of `touch`/`tee`/`truncate`, and the literal path of interpreter
+writes (`open(...,'w')`, `Path.write_text`, `os.remove`, `shutil`, `fs.writeFileSync`) across `-c` strings and
+heredocs. It is quote-aware, and data heredoc bodies are ignored. `gate.bash_change` makes the targets relative to
+cwd, strips `./`, and expands `~`, braces and globs against cwd. A deleted or moved directory that holds a file
+matching a forbidden or scope glob trips that glob. `Classification.removed` lists the deleted or moved operands.
+`ledger label|calibrate|mark-good` need the user's exact grant (`authority._GRANT_SUBCOMMANDS`). A fit keeps one
+label per tool call and cannot raise tau more than `MAX_TAU_RISE = 0.10` above the configured default.

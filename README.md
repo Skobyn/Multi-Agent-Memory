@@ -217,5 +217,10 @@ python3 -I bin/em-hook ledger mark-good <session_id>   # a session you know was 
 python3 -I bin/em-hook ledger calibrate        # per-type thresholds, false-deny ceiling 2%
 ```
 
+Run these from your own terminal, or type them as `/ledger label ...` in Claude Code. `label`,
+`calibrate` and `mark-good` loosen or tighten the gate, so the plugin refuses them when the agent
+runs them without an exact grant from your turn. A fit keeps one label per tool call (the last) and
+cannot raise a type's threshold more than 0.10 above its configured default.
+
 Transcript fixtures under `tests/fixtures/` cover Claude Code 2.1.311 and the older
 `compact_boundary` format; the reader is defensive because the format is undocumented.
