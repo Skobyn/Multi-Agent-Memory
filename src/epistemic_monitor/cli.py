@@ -256,7 +256,7 @@ def ledger(argv: list[str]) -> int:
                     print(f"confirm  {r['entry']}  the user appears to have restated this advisory entry {r['restated']}x; "
                           f"if you meant it, run: em ledger confirm {r['entry']}")
             if not any(rep.values()):
-                print("(no feedback signals yet; label flagged calls with: em ledger label <tool_use_id> conflict|ok)")
+                print("(no feedback signals yet; label flagged calls with: /ledger label <tool_use_id> conflict|ok, typed by the user)")
         elif args.cmd == "why":
             from .feedback import why_report
             rep = why_report(store.recent_interventions(20000), args.tool_use_id, store.get_entry)
@@ -278,7 +278,7 @@ def ledger(argv: list[str]) -> int:
                       f"max_p={r.get('max_p_conflict')}  flagged={r.get('flagged')}  conflicts={r.get('conflicts')}")
                 for eid, sc in (r.get("scores") or {}).items():
                     print(f"      {eid}: p={sc.get('p_conflict')} sev={sc.get('severity')} tau={sc.get('tau')}")
-            print("\nlabel with: em ledger label <tool_use_id> conflict|ok")
+            print("\nlabel with: /ledger label <tool_use_id> conflict|ok (the user types it; the agent cannot run it unasked)")
         elif args.cmd == "label":
             from .calibration import add_label
             rec = next((r for r in store.recent_interventions(5000) if r.get("kind") == "gate" and r.get("tool_use_id") == args.tool_use_id), None)

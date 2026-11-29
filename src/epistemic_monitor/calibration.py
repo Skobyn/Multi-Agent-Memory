@@ -19,6 +19,9 @@ from .schema import now_iso
 
 GRID = [round(0.30 + 0.05 * i, 2) for i in range(14)]  # 0.30 .. 0.95
 MIN_LABELS_PER_TYPE = 12
+# How far a fit may raise a type's threshold above its configured default. Raising tau loosens the gate, so a label
+# set that would move it further (forged by a direct file write, or simply skewed) is capped (2026-11-29).
+MAX_TAU_RISE = 0.10
 
 
 @dataclass
@@ -32,7 +35,12 @@ class Calibration:
     details: dict[str, Any] = field(default_factory=dict)
 
     def tau(self, entry_type: str, default: float) -> float:
-        return float(self.tau_by_type.get(entry_type, default))
+        """The fitted threshold, never more than ``MAX_TAU_RISE`` above the default, whoever wrote the file."""
+        try:
+            v = float(self.tau_by_type.get(entry_type, default))
+        except (TypeError, ValueError):
+            return default
+        return min(v, round(default + MAX_TAU_RISE, 2))
 
     @property
     def calibrated(self) -> bool:
@@ -140,6 +148,24 @@ def fit_tau(samples: list[tuple[float, bool]], max_false_deny: float = 0.02) -> 
                       "false_deny": round(fallback_fd, 4)}
 
 
+def _latest_per_call(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One label per tool call, the last one written: relabelling a call corrects it, it does not add samples."""
+    last: dict[str, dict[str, Any]] = {}
+    for lab in labels:
+        tid = lab.get("tool_use_id")
+        if tid:   # the CLI always records the call; a label without one was not written by it
+            last.pop(str(tid), None)
+            last[str(tid)] = lab
+    return list(last.values())
+
+
+def _default_tau(cfg: Config, etype: str) -> float:
+    try:
+        return float((cfg.get("gate", "tau_by_type", {}) or {}).get(etype, cfg.get("gate", "tau_default", 0.75)))
+    except (TypeError, ValueError):
+        return 0.75
+
+
 def fit_quantile(session_max_scores: list[float], alpha: float = 0.05) -> float | None:
     """(1-α) quantile of the per-session maximum conflict score on known-good sessions."""
     if len(session_max_scores) < 5:
@@ -153,7 +179,7 @@ def calibrate(cfg: Config, gate_records: list[dict[str, Any]], max_false_deny: f
               alpha: float = 0.05, min_labels: int = MIN_LABELS_PER_TYPE) -> Calibration:
     """Fit from labels (each: {tool_use_id, label: conflict|ok, scores: {entry_id: p}, types: {entry_id: type}})
     and from gate records of known-good sessions (shadow scores)."""
-    labels = read_labels(cfg)
+    labels = _latest_per_call(read_labels(cfg))
     by_type: dict[str, list[tuple[float, bool]]] = {}
     for lab in labels:
         is_conflict = lab.get("label") == "conflict"
@@ -171,6 +197,10 @@ def calibrate(cfg: Config, gate_records: list[dict[str, Any]], max_false_deny: f
             continue
         tau, stats = fit_tau(samples, max_false_deny)
         if tau is not None:
+            cap = round(_default_tau(cfg, etype) + MAX_TAU_RISE, 2)
+            if tau > cap:
+                stats = {**stats, "capped_from": tau, "cap": cap}
+                tau = cap
             cal.tau_by_type[etype] = tau
         cal.details[etype] = stats
     good = set(good_sessions(cfg))
