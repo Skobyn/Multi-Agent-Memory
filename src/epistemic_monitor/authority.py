@@ -30,6 +30,9 @@ _CLI_RE = re.compile(r"em-hook|epistemic_monitor|(?:^|[\s;&|(`'\"/])em\s+ledger\
 _LEDGER_RE = re.compile(r"\bledger\b")
 # confirm; --user and its argparse abbreviations (--u, --us, --use); --by user / --by=user and abbreviations (--b)
 _MARKER_RE = re.compile(r"\bconfirm\b|--u(?:s(?:er?)?)?(?![\w-])|--by?(?:=|\s+)['\"]?user\b", re.IGNORECASE)
+# subcommands whose whole purpose is to tune the gate: labels and a refit loosen deny thresholds (2026-11-29, PROVE
+# 2611.34215: a verifier that grades its own verdicts drifts into accepting violations), so they need the user's grant
+_GRANT_SUBCOMMANDS = frozenset({"label", "calibrate", "mark-good"})
 _HOOK_UPS_RE = re.compile(r"\bhook\b.*user[_-]prompt[_-]submit", re.IGNORECASE | re.DOTALL)
 _LEDGER_ARGS_RE = re.compile(r"<command-name>/?(?:[\w.-]+:)?ledger</command-name>\s*<command-args>(.*?)</command-args>",
                              re.DOTALL)
@@ -186,6 +189,12 @@ def granted_invocations(user_text: str) -> list[tuple[str, ...]]:
     return out
 
 
+def _needs_grant(inv: tuple[str, ...]) -> bool:
+    """A ledger invocation acts with the user's authority: a user marker, or a threshold-tuning subcommand (matched
+    on the subcommand token, so ``add --statement "label the axes"`` is not caught)."""
+    return bool(inv) and (inv[0] in _GRANT_SUBCOMMANDS or bool(_MARKER_RE.search(" ".join(inv))))
+
+
 def check(command: str, last_user_text: str | None, used: set[tuple[str, ...]] | None = None) -> tuple[str | None, list[tuple[str, ...]]]:
     """(reason to refuse or None, the granted invocations this command uses).
 
@@ -195,11 +204,13 @@ def check(command: str, last_user_text: str | None, used: set[tuple[str, ...]] |
     if _HOOK_UPS_RE.search(command):
         return ("Epistemic monitor: running the user_prompt_submit hook by hand would apply SUPERSEDE lines with the "
                 "user's authority. Claude Code runs hooks itself; do not run it from Bash."), []
-    if not (_LEDGER_RE.search(command) and _MARKER_RE.search(command)):
+    if not _LEDGER_RE.search(command):
+        return None, []
+    wanted = [inv for inv in invocations(command) if _needs_grant(inv)]
+    if not wanted and not _MARKER_RE.search(command):
         return None, []
     used = used or set()
     granted = granted_invocations(last_user_text or "")
-    wanted = [inv for inv in invocations(command) if _MARKER_RE.search(" ".join(inv))]
     ok = bool(wanted) and all(inv in granted and inv not in used for inv in wanted)
     if ok and expands(command):
         return ("Epistemic monitor: this ledger command acts with the user's authority, and the shell would expand "
@@ -209,6 +220,6 @@ def check(command: str, last_user_text: str | None, used: set[tuple[str, ...]] |
         return None, wanted
     shown = " ".join(wanted[0]) if wanted else "<subcommand> <id> ..."
     return ("Epistemic monitor: this ledger command acts with the user's authority (`confirm`, `--user` or "
-            "`--by user`), and the user's latest message does not contain this exact command (or it already ran). "
+            "`--by user`, or `label`, `calibrate` and `mark-good`, which tune the gate's thresholds), and the user's latest message does not contain this exact command (or it already ran). "
             "Only the user can grant that. Do not retry or rephrase it; ask them, and if they want it they can type "
             f"`/ledger {shown}` themselves (or `SUPERSEDE <id>: <reason>` to change a decision)."), []

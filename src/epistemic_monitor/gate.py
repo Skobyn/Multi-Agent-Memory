@@ -14,6 +14,7 @@ never the agent's own confidence; and never blocks on a slow model.
 from __future__ import annotations
 
 import fnmatch
+import glob as _glob
 import hashlib
 import json
 import os
@@ -67,6 +68,15 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    # Bash only: write targets relative to cwd, with braces and globs expanded; and the deleted or moved operands
+    targets: list[str] | None = None
+    removed: list[str] = field(default_factory=list)
+    cwd: str = ""
+
+    def bash_targets(self) -> list[str]:
+        if self.tool != "Bash":
+            return []
+        return self.targets if self.targets is not None else [_norm(p) for p in classify(self.command).paths]
 
     @property
     def is_mutating(self) -> bool:
@@ -136,11 +146,73 @@ def _rel(path: str, cwd: str) -> str:
         return path
 
 
+def _norm(path: str) -> str:
+    """`./src/a.py` and `src//a.py` as `src/a.py`; a path outside cwd keeps its `..`."""
+    p = os.path.normpath(path) if path else path
+    return "" if p == "." and not path.startswith(".") else p
+
+
+_BRACE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+_MAX_EXPANSIONS = 256
+
+
+def _expand(path: str, cwd: str) -> list[str]:
+    """What the shell would hand the command: tilde, one level of braces at a time, then globs against cwd (a glob
+    that matches nothing stays literal, as in bash)."""
+    out, todo = [], [os.path.expanduser(path)]
+    while todo and len(out) < _MAX_EXPANSIONS:
+        p = todo.pop()
+        m = _BRACE.search(p)
+        if m:
+            todo += [p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(",")][:_MAX_EXPANSIONS]
+            continue
+        rel = _rel(p, cwd)
+        if any(c in rel for c in "*?[") and not os.path.isabs(rel):
+            try:
+                hits = sorted(_glob.glob(rel, root_dir=cwd))[:_MAX_EXPANSIONS]
+            except (OSError, ValueError, TypeError):
+                hits = []
+            out += hits or [rel]
+        else:
+            out.append(rel)
+    return [_norm(p) for p in out if p]
+
+
+def bash_change(command: str, cwd: str) -> Change:
+    c = classify(command, cwd)
+    targets: list[str] = []
+    removed: list[str] = []
+    for p in c.paths:
+        targets += [t for t in _expand(p, cwd) if t not in targets]
+    for p in c.removed:
+        removed += [t for t in _expand(p, cwd) if t not in removed]
+    return Change(tool="Bash", text=command, command=command, targets=targets, removed=removed, cwd=cwd)
+
+
+def _removes_match(removed: list[str], glob: str, cwd: str) -> str | None:
+    """A deleted or moved directory that holds an existing file matching the glob: `rm -r src` takes `src/auth.py`."""
+    for d in removed:
+        base = "" if d in (".", "") else d.rstrip("/") + "/"
+        if not os.path.isdir(os.path.join(cwd, d or ".")):
+            continue
+        try:
+            hits = _glob.glob(glob, root_dir=cwd, recursive=True)[:_MAX_EXPANSIONS]
+        except (OSError, ValueError, TypeError):
+            continue
+        for h in hits:
+            if _norm(h).startswith(base):
+                return d
+    return None
+
+
 def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> Change:
     ti = tool_input or {}
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
-        return Change(tool=tool, text=cmd, command=cmd)
+        try:
+            return bash_change(cmd, cwd)
+        except Exception:   # never lose the gate over path expansion; fall back to the classifier's literal paths
+            return Change(tool=tool, text=cmd, command=cmd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
     if tool == "Write":
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
@@ -156,7 +228,8 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
 
 
 def _match_glob(path: str, glob: str) -> bool:
-    return fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob)
+    return fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob) or (
+        glob.startswith("./") and fnmatch.fnmatch(path, glob[2:]))
 
 
 def entry_in_scope(entry: Entry, change: Change) -> bool:
@@ -165,10 +238,12 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     if entry.scope.paths:
         targets = [change.path] if change.path else []
         if change.tool == "Bash":
-            targets = classify(change.command).paths
+            targets = change.bash_targets() + change.removed
         if not targets:
             return False
-        return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
+        return any(_match_glob(t, g) for t in targets for g in entry.scope.paths) or bool(
+            change.removed and change.cwd and any(_removes_match(change.removed, g, change.cwd) is not None
+                                                  for g in entry.scope.paths))
     return True
 
 
@@ -184,10 +259,12 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
             elif kind == "path_glob_forbidden":
-                paths = [change.path] if change.path else (classify(change.command).paths if change.tool == "Bash" else [])
-                for p in paths:
-                    if _match_glob(p, f["glob"]):
-                        trips.append(Trip(entry.id, kind, f"path {p} matches forbidden glob {f['glob']}"))
+                paths = [change.path] if change.path else change.bash_targets()
+                hit = next((p for p in paths if _match_glob(p, f["glob"])), None)
+                if hit:
+                    trips.append(Trip(entry.id, kind, f"path {hit} matches forbidden glob {f['glob']}"))
+                elif change.removed and (d := _removes_match(change.removed, f["glob"], cwd)) is not None:
+                    trips.append(Trip(entry.id, kind, f"removing {d} takes files matching forbidden glob {f['glob']}"))
             elif kind == "path_glob_required_with" and change.tool == "Write" and change.is_new_file and change.path \
                     and _match_glob(change.path, f["glob"]):
                 companion = f["requires"].replace("{stem}", Path(change.path).stem)
