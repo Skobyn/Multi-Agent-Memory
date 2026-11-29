@@ -153,55 +153,87 @@ def _norm(path: str) -> str:
 
 
 _BRACE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-_MAX_EXPANSIONS = 256
+_MAX_EXPANSIONS = 64          # paths one operand may expand to
+_MAX_GLOB_CALLS = 16          # glob calls per Bash command
+_MAX_WALK = 5000              # directory entries read per removed directory and glob
 
 
-def _expand(path: str, cwd: str) -> list[str]:
-    """What the shell would hand the command: tilde, one level of braces at a time, then globs against cwd (a glob
-    that matches nothing stays literal, as in bash)."""
-    out, todo = [], [os.path.expanduser(path)]
+def _resolve(path: str, cwd: str) -> str:
+    """Relative to cwd, with `..` and `./` resolved: `../repo/src/a.py` from `/x/repo` is `src/a.py`."""
+    p = os.path.expanduser(path)
+    if not cwd:
+        return _norm(p)
+    try:
+        return _norm(os.path.relpath(os.path.normpath(os.path.join(cwd, p)), cwd))
+    except ValueError:
+        return _norm(p)
+
+
+def _expand(path: str, cwd: str, budget: list[int]) -> list[str]:
+    """What the shell would hand the command: tilde, braces, then globs against cwd (a glob that matches nothing
+    stays literal, as in bash). ``budget`` caps the glob calls for the whole command."""
+    out: list[str] = []
+    todo = [path]
     while todo and len(out) < _MAX_EXPANSIONS:
         p = todo.pop()
         m = _BRACE.search(p)
-        if m:
-            todo += [p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(",")][:_MAX_EXPANSIONS]
+        if m and len(todo) + len(out) < _MAX_EXPANSIONS:
+            todo += [p[:m.start()] + alt + p[m.end():] for alt in m.group(1).split(",")]
             continue
-        rel = _rel(p, cwd)
-        if any(c in rel for c in "*?[") and not os.path.isabs(rel):
+        rel = _resolve(p, cwd)
+        if any(c in rel for c in "*?[") and not os.path.isabs(rel) and budget[0] > 0 and cwd:
+            budget[0] -= 1
             try:
-                hits = sorted(_glob.glob(rel, root_dir=cwd))[:_MAX_EXPANSIONS]
+                it = _glob.iglob(rel, root_dir=cwd)
+                hits = [h for _, h in zip(range(_MAX_EXPANSIONS), it)]
             except (OSError, ValueError, TypeError):
                 hits = []
-            out += hits or [rel]
+            out += [_norm(h) for h in hits] or [rel]
         else:
             out.append(rel)
-    return [_norm(p) for p in out if p]
+    return [p for p in out if p]
 
 
 def bash_change(command: str, cwd: str) -> Change:
     c = classify(command, cwd)
+    budget = [_MAX_GLOB_CALLS]
     targets: list[str] = []
     removed: list[str] = []
     for p in c.paths:
-        targets += [t for t in _expand(p, cwd) if t not in targets]
+        targets += [t for t in _expand(p, cwd, budget) if t not in targets]
     for p in c.removed:
-        removed += [t for t in _expand(p, cwd) if t not in removed]
+        removed += [t for t in _expand(p, cwd, budget) if t not in removed]
     return Change(tool="Bash", text=command, command=command, targets=targets, removed=removed, cwd=cwd)
 
 
 def _removes_match(removed: list[str], glob: str, cwd: str) -> str | None:
-    """A deleted or moved directory that holds an existing file matching the glob: `rm -r src` takes `src/auth.py`."""
+    """A deleted or moved directory that holds an existing file matching the glob: `rm -r src` takes `src/auth.py`.
+
+    Only the removed directory is walked (bounded), never the whole tree, so the benign case stays cheap."""
     for d in removed:
+        if d.startswith(".."):
+            continue                      # outside the project
         base = "" if d in (".", "") else d.rstrip("/") + "/"
-        if not os.path.isdir(os.path.join(cwd, d or ".")):
+        root = os.path.join(cwd, d or ".")
+        if not os.path.isdir(root):
             continue
-        try:
-            hits = _glob.glob(glob, root_dir=cwd, recursive=True)[:_MAX_EXPANSIONS]
-        except (OSError, ValueError, TypeError):
-            continue
-        for h in hits:
-            if _norm(h).startswith(base):
+        lit = re.split(r"[*?\[]", glob, maxsplit=1)[0]
+        if not (lit.startswith(base) or base.startswith(lit)):
+            continue                      # the glob's literal prefix lies outside this directory
+        if not any(c in glob for c in "*?["):
+            if glob.startswith(base) and os.path.exists(os.path.join(cwd, glob)):
                 return d
+            continue
+        seen = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [n for n in dirnames if n not in (".git", "node_modules", ".venv", "venv", "__pycache__")]
+            for f in filenames:
+                seen += 1
+                rel = _norm(os.path.relpath(os.path.join(dirpath, f), cwd))
+                if _match_glob(rel, glob):
+                    return d
+            if seen > _MAX_WALK:
+                break
     return None
 
 

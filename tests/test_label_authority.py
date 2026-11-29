@@ -68,3 +68,18 @@ def test_pre_tool_use_denies_an_ungranted_calibrate(cfg, tmp_path):
     out = _run("pre_tool_use", {"tool_name": "Bash", "tool_input": {"command": f"{CLI} calibrate --min-labels 1"},
                                 "transcript_path": path, "tool_use_id": "t2"}, cfg)
     assert not _denied(out)
+
+
+def test_a_hand_written_calibration_file_is_clamped(cfg):
+    import json
+    from epistemic_monitor.calibration import load_calibration, provider_key
+    cfg.ensure_dirs()
+    cfg.calibration_path.write_text(json.dumps({"provider_key": provider_key(cfg), "tau_by_type": {"constraint": 0.95}}))
+    assert load_calibration(cfg).tau("constraint", 0.75) == 0.85
+    assert load_calibration(cfg).tau("constraint", 0.9) == 0.95
+
+
+def test_labels_without_a_tool_call_are_ignored(cfg):
+    for _ in range(30):
+        add_label(cfg, {"label": "ok", "scores": {"C-0001": 0.9}, "types": {"C-0001": "constraint"}})
+    assert "constraint" not in calibrate(cfg, [], min_labels=12).tau_by_type

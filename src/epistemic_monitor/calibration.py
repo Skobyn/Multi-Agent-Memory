@@ -35,7 +35,12 @@ class Calibration:
     details: dict[str, Any] = field(default_factory=dict)
 
     def tau(self, entry_type: str, default: float) -> float:
-        return float(self.tau_by_type.get(entry_type, default))
+        """The fitted threshold, never more than ``MAX_TAU_RISE`` above the default, whoever wrote the file."""
+        try:
+            v = float(self.tau_by_type.get(entry_type, default))
+        except (TypeError, ValueError):
+            return default
+        return min(v, round(default + MAX_TAU_RISE, 2))
 
     @property
     def calibrated(self) -> bool:
@@ -146,15 +151,12 @@ def fit_tau(samples: list[tuple[float, bool]], max_false_deny: float = 0.02) -> 
 def _latest_per_call(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One label per tool call, the last one written: relabelling a call corrects it, it does not add samples."""
     last: dict[str, dict[str, Any]] = {}
-    anon: list[dict[str, Any]] = []
     for lab in labels:
         tid = lab.get("tool_use_id")
-        if tid:
+        if tid:   # the CLI always records the call; a label without one was not written by it
             last.pop(str(tid), None)
             last[str(tid)] = lab
-        else:
-            anon.append(lab)
-    return anon + list(last.values())
+    return list(last.values())
 
 
 def _default_tau(cfg: Config, etype: str) -> float:

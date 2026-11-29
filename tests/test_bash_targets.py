@@ -90,3 +90,58 @@ def test_documented_miss_obfuscated_path(store, repo):
     """A path built at run time is not seen at Tier 0 (a PostToolUse fingerprint is the specified fix)."""
     _auth(store)
     assert _trips(store, repo, "python3 -c \"open('src/'+'auth.py','w')\"") == []
+
+
+# ---- second round: review of the finished diff
+ROUND2_DENY = [
+    "cat <<'EOF' | bash\nrm src/auth.py\nEOF", "cat <<'EOF' | sh -s\nrm src/auth.py\nEOF",
+    "cat <<'EOF' | xargs rm\nsrc/auth.py\nEOF", "ssh host <<'EOF'\nrm src/auth.py\nEOF",
+    'grep -n "cout << endl" src/main.cpp\nrm src/auth.py',
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF)\" && rm src/auth.py",
+    "cp auth.py src/", "mv auth.py src/", "cp -t src auth.py", "mv --target-directory=src auth.py",
+    "sudo -u root mv src/auth.py /tmp/x", "sudo -E mv src/auth.py /tmp/x", "nice -n 5 mv src/auth.py /tmp/x",
+    "timeout 5 mv src/auth.py /tmp/x", "env -u FOO mv src/auth.py /tmp/x",
+    "if true; then mv src/auth.py /tmp/x; fi", "for f in a; do mv src/auth.py /tmp/x; done",
+    "{ mv src/auth.py /tmp/x; }", "! mv src/auth.py /tmp/x",
+    "rm ../{name}/src/auth.py", "mv ../{name}/src/auth.py /tmp/x", "rm -rf ../{name}",
+    "python3 -c \"import shutil; shutil.rmtree('src')\"", "node -e \"require('fs').rmSync('src', {recursive: true})\"",
+    'python3 -c "import os; os.rename(\\"src/auth.py\\", \\"x\\")"', "python3 -c \"import os; os.remove(r'src/auth.py')\"",
+]
+ROUND2_ALLOW = [
+    "git commit -m \"$(cat <<'EOF'\nTests: python3 no longer calls os.remove('src/auth.py') directly\nEOF\n)\"",
+    "grep -rn \"Path('src/auth.py').unlink\" tests && python3 -m pytest -q",
+    "perl -Mstrict -e 'print 1' src/auth.py", "perl -Ilib -ne 'print' src/auth.py",
+]
+
+
+@pytest.mark.parametrize("cmd", ROUND2_DENY)
+def test_round2_trips(store, repo, cmd):
+    _auth(store)
+    assert _trips(store, repo, cmd.replace("{name}", repo.name)) == ["path_glob_forbidden"], cmd
+
+
+@pytest.mark.parametrize("cmd", ROUND2_ALLOW)
+def test_round2_does_not_trip(store, repo, cmd):
+    _auth(store)
+    assert _trips(store, repo, cmd) == [], cmd
+
+
+def test_glob_leading_deletes_keep_their_verdict():
+    for cmd in ("rm -f *.log", "rm -rf *.egg-info"):
+        assert classify(cmd).verdict == "no_source_write", cmd
+
+
+def test_bounded_work_on_a_big_tree(store, tmp_path):
+    for i in range(300):
+        d = tmp_path / f"out{i}"
+        d.mkdir()
+    big = tmp_path / "big"
+    for i in range(60):
+        (big / f"d{i}").mkdir(parents=True)
+        for j in range(150):
+            (big / f"d{i}" / f"f{j}.txt").write_text("")
+    make_entry(store, type="constraint", statement="No keys.", falsifiers=[{"kind": "path_glob_forbidden", "glob": "**/*.pem"}])
+    t = time.perf_counter()
+    for cmd in ("rm -rf out*", "mv out* /tmp/", "rm -f */*/*{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.txt", "rm -rf big"):
+        run_tier0(store.active_entries(), "Bash", {"command": cmd}, str(tmp_path))
+    assert time.perf_counter() - t < 2.0
