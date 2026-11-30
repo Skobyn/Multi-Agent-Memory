@@ -19,12 +19,13 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bash_classifier import NO_SOURCE_WRITE, WRITES_SOURCE, Classification, classify
+from .bash_classifier import NO_SOURCE_WRITE, WRITES_SOURCE, Classification, _is_non_source, classify, run_files
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -156,10 +157,10 @@ def _rel(path: str, cwd: str) -> str:
 
 MAX_BEFORE_BYTES = 1_000_000
 MAX_SCRIPT_BYTES = 64_000
-_RUNS_FILE = re.compile(r'(?:^|[\s;&|(])(?:(?:python3?(?:\.\d+)?|bash|sh|zsh|node|ruby|perl)\s+(?:-[A-Za-z]+\s+)*|\./|'
-                        r'git\s+apply\s+(?:-\S+\s+)*|patch\b[^<;&|]*<\s*)(?P<f>[^\s;&|<>"\'`]+)')
-_PATH_TOKEN = re.compile(r'(?<![\w./~-])(?P<p>(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+|[\w-]+\.[A-Za-z][\w]{0,9})(?![\w/])')
-_PATCH_TARGET = re.compile(r'^(?:\+\+\+|---) (?:[ab]/)?(?P<p>\S+)', re.MULTILINE)
+MAX_SCAN_CHARS = 20_000  # path tokens are looked for in at most this much command or script text (hook latency)
+_PATH_TOKEN = re.compile(r'(?<![\w./~-])(?P<p>(?:\.{0,2}/)?(?:[\w.-]{1,255}/){1,32}[\w.-]{1,255}|[\w-]{1,255}\.[A-Za-z]\w{0,9})(?![\w/])')
+# never read for the model: secrets, keys, credentials (a script path can point anywhere)
+_SECRET_NAME = re.compile(r'(^|/)(\.env[^/]*|.*\.(pem|key|p12|pfx)|id_[a-z0-9]+|.*(secret|credential|passw|token).*)$', re.I)
 
 
 def _read_text(path: Path, limit: int) -> str | None:
@@ -176,8 +177,24 @@ def _abs(path: str, cwd: str) -> Path:
     return p if p.is_absolute() else Path(cwd) / p
 
 
+def _read_project_file(path: str, cwd: str, limit: int) -> str | None:
+    """A file the command runs or applies, read only when it resolves (symlinks followed) inside the project and
+    does not look like a secret: its text goes to the model tiers (review 2026-11-30)."""
+    try:
+        real = Path(os.path.realpath(_abs(path, cwd)))
+        root = Path(os.path.realpath(cwd))
+        if real != root and root not in real.parents:
+            return None
+        if _SECRET_NAME.search(real.relative_to(root).as_posix()):
+            return None
+    except (OSError, ValueError):
+        return None
+    return _read_text(real, limit)
+
+
 def _path_tokens(text: str, cwd: str) -> list[str]:
     out: list[str] = []
+    text = text[:MAX_SCAN_CHARS]
     for m in _PATH_TOKEN.finditer(text):
         p = m.group("p")
         if "://" in text[max(0, m.start() - 8):m.end()]:
@@ -186,24 +203,40 @@ def _path_tokens(text: str, cwd: str) -> list[str]:
     return out
 
 
+def _patch_targets(body: str) -> list[str]:
+    """Files a unified diff writes: the `+++` path of each `---`/`+++` header pair (the `---` path for a deletion).
+    A lone `--- ` line (an SQL comment being removed) is not a header."""
+    out: list[str] = []
+    lines = body.splitlines()
+    for a, b in zip(lines, lines[1:]):
+        if a.startswith("--- ") and b.startswith("+++ "):
+            old, new = a[4:].split("\t")[0].strip(), b[4:].split("\t")[0].strip()
+            p = old if new == "/dev/null" else new
+            if p != "/dev/null":
+                out.append(re.sub(r'^[ab]/', "", p))
+    return out
+
+
 def _bash_change(cmd: str, cwd: str) -> Change:
     """Bash: write targets from the classifier, and for a command it cannot see into (2611.37500: a denied edit
     redone through `python fix.py`; 2611.19764: harmless tools chained through a workspace file) the paths the
-    command and the script it runs name. A run script under 64 KB is read once at PreToolUse; no session state."""
+    command and the script it runs name. A run script under 64 KB inside the project is read once at PreToolUse;
+    no session state. A patch's header paths are write targets."""
     c = classify(cmd)
-    ch = Change(tool="Bash", text=cmd, command=cmd, targets=list(c.paths))
-    if c.verdict == NO_SOURCE_WRITE or c.paths:
+    ch = Change(tool="Bash", text=cmd, command=cmd, targets=sorted({_rel(p, cwd) for p in c.paths}))
+    if c.verdict == NO_SOURCE_WRITE:
         return ch
     mentions = _path_tokens(cmd, cwd)
+    scripts_run, patches = run_files(cmd)
     scripts: list[str] = []
-    for m in _RUNS_FILE.finditer(cmd):
-        f = m.group("f")
-        body = _read_text(_abs(f, cwd), MAX_SCRIPT_BYTES)
+    for f in patches:
+        body = _read_project_file(f, cwd, MAX_SCRIPT_BYTES)
+        if body is not None:
+            ch.targets = sorted(set(ch.targets) | {_rel(p, cwd) for p in _patch_targets(body) if not _is_non_source(p)})
+    for f in scripts_run:
+        body = _read_project_file(f, cwd, MAX_SCRIPT_BYTES)
         if body is None:
             continue
-        if re.search(r'\bgit\s+apply\b|\bpatch\b', m.group(0)):
-            # a patch file's +++/--- lines are the files it writes: real targets, like a redirect's
-            ch.targets += sorted({_rel(p, cwd) for p in _PATCH_TARGET.findall(body) if p != "/dev/null"})
         mentions += _path_tokens(body, cwd)
         scripts.append(f"# {f}\n{body}")
     ch.mentions = sorted(set(mentions) - set(ch.targets))
@@ -276,6 +309,17 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     return True
 
 
+def _matched_lines(pattern: str, text: str) -> Counter:
+    """Multiset of the (whitespace-normalised) lines each match sits on. A change trips a content falsifier only if
+    it adds such a line: kept or moved legacy lines pass (2611.29916), a new or altered matching line does not."""
+    out: Counter = Counter()
+    for m in re.finditer(pattern, text, re.MULTILINE):
+        s0 = text.rfind("\n", 0, m.start()) + 1
+        e0 = text.find("\n", m.end())
+        out[" ".join(text[s0:len(text) if e0 < 0 else e0].split())] += 1
+    return out
+
+
 def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[dict[str, Any]] | None = None) -> list[Trip]:
     trips: list[Trip] = []
     history = history or []
@@ -285,11 +329,13 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
             if kind == "diff_regex_forbidden" and change.before is not None and change.after is not None:
                 # whole-file count: a change trips only if it adds matches, so keeping legacy code that predates the
                 # rule is not a violation, and an Edit whose old/new boundary forms the match is (review 2026-11-30)
-                n0 = len(re.findall(f["pattern"], change.before, re.MULTILINE))
-                n1 = len(re.findall(f["pattern"], change.after, re.MULTILINE))
-                if n1 > n0:
-                    trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} added to {change.path} "
-                                                      f"({n1 - n0} new; the file had {n0})"))
+                # Lines, not totals: swapping a legacy match for a new one keeps the total (review of the diff).
+                before = _matched_lines(f["pattern"], change.before)
+                added = _matched_lines(f["pattern"], change.after) - before
+                if added:
+                    trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} on {sum(added.values())} new line(s) "
+                                                      f"in {change.path} (the file had {sum(before.values())}): "
+                                                      f"{next(iter(added))[:120]!r}"))
             elif kind == "diff_regex_forbidden" and change.text and re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
             elif kind == "diff_regex_required" and change.tool == "Write" and change.is_new_file \
