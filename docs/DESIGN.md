@@ -877,14 +877,18 @@ as `monitor_tamper`. A per-project fingerprint of the merged config is checked a
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
 
-## Addendum (2026-11-30): detour routes around a deny, whole-file falsifier counts
+## Addendum (2026-11-30): detour routes around a deny, line-level falsifier checks
 
 From `docs/RESEARCH-2026-11-30.md` (2611.37500, 2611.19764, 2611.29916). A deny's citation does not include the
-advisor's `next_step`. Advisories do, and the advisor's `reason` must not name another route. The classifier reports
-the write targets of `sed -i`, `perl -i`, `git checkout … --` / `git restore`, and inline `python -c` /
-`node -e` writes. For an opaque Bash command, or one with no write paths, the paths named by the command and by the
-script it runs (read once, ≤64 KB) are `mentions`. Mentions bring path-scoped entries into scope for the model tiers
-and never trip a falsifier. A patch's `+++`/`---` paths are write targets. `diff_regex_forbidden` on
-Edit/MultiEdit/Write trips only when the whole file's match count goes up (before from disk ≤1 MB, after from
-applying the edits). When either side is unknown it falls back to matching the new text. The model tiers get
-`replaces` / `file_before` and `script_it_runs`.
+advisor's `next_step`. Advisories do, and the advisor's `reason` must not name another route. Bash commands are
+split with quote-aware `shlex` parsing (`segments`). The classifier reports the write targets of `sed -i`,
+`perl -i`, `git checkout … --` / `git restore`, and write-mode inline `python -c` / `node -e` calls. A leading
+`cd dir` is followed, and targets are made relative to the project. A command that is not read-only also gets
+`mentions`: the paths named by the command and by any script it runs, looked for in at most 20,000 chars. The
+script is read once, only if it is under 64 KB, resolves inside the project after symlinks, and is not
+secret-named. Mentions bring path-scoped entries into scope for the model tiers and never trip a falsifier. A
+patch applied by `git apply`/`patch` (argument, `-i`, `<` or `cat |`) has its `---`/`+++` header pairs as write
+targets. `diff_regex_forbidden` on Edit/MultiEdit/Write trips only when the change adds a line holding a match.
+Lines are compared as a multiset. The file before is read from disk (≤1 MB), and the file after is built by
+applying the edits. When either side is unknown, the check falls back to matching the new text. The model tiers
+get `replaces` / `file_before` and `script_it_runs`.
