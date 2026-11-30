@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bash_classifier import WRITES_SOURCE, Classification, classify
+from .bash_classifier import NO_SOURCE_WRITE, WRITES_SOURCE, Classification, classify
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -56,7 +56,8 @@ Use "supersede_proposed" when the change is a deliberate, reasonable replacement
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short: say only why the change
+conflicts or not, and never name another tool, command, file or route that would reach the same effect."""
 
 
 # ---------------------------------------------------------------- data
@@ -67,6 +68,23 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    # Whole file before and after an Edit/MultiEdit/Write, when the file could be read and every old_string found.
+    # None means unknown: content falsifiers then fall back to matching the new text alone (fail closed).
+    before: str | None = None
+    after: str | None = None
+    replaced: str = ""             # the old_string(s) an Edit replaces, shown to the model tiers
+    # Bash only. targets: files the command writes (falsifier-eligible). mentions: paths an opaque command or the
+    # script it runs names (brings path-scoped entries into scope for the model tiers, never trips a falsifier).
+    targets: list[str] | None = None
+    mentions: list[str] = field(default_factory=list)
+    script: str = ""               # bounded text of the script an opaque command runs, for the model tiers
+
+    def write_targets(self) -> list[str]:
+        if self.path:
+            return [self.path]
+        if self.tool != "Bash":
+            return []
+        return self.targets if self.targets is not None else classify(self.command).paths
 
     @property
     def is_mutating(self) -> bool:
@@ -136,20 +154,108 @@ def _rel(path: str, cwd: str) -> str:
         return path
 
 
+MAX_BEFORE_BYTES = 1_000_000
+MAX_SCRIPT_BYTES = 64_000
+_RUNS_FILE = re.compile(r'(?:^|[\s;&|(])(?:(?:python3?(?:\.\d+)?|bash|sh|zsh|node|ruby|perl)\s+(?:-[A-Za-z]+\s+)*|\./|'
+                        r'git\s+apply\s+(?:-\S+\s+)*|patch\b[^<;&|]*<\s*)(?P<f>[^\s;&|<>"\'`]+)')
+_PATH_TOKEN = re.compile(r'(?<![\w./~-])(?P<p>(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+|[\w-]+\.[A-Za-z][\w]{0,9})(?![\w/])')
+_PATCH_TARGET = re.compile(r'^(?:\+\+\+|---) (?:[ab]/)?(?P<p>\S+)', re.MULTILINE)
+
+
+def _read_text(path: Path, limit: int) -> str | None:
+    try:
+        if not path.is_file() or path.stat().st_size > limit:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _abs(path: str, cwd: str) -> Path:
+    p = Path(os.path.expanduser(path))
+    return p if p.is_absolute() else Path(cwd) / p
+
+
+def _path_tokens(text: str, cwd: str) -> list[str]:
+    out: list[str] = []
+    for m in _PATH_TOKEN.finditer(text):
+        p = m.group("p")
+        if "://" in text[max(0, m.start() - 8):m.end()]:
+            continue
+        out.append(_rel(p[2:] if p.startswith("./") else p, cwd))
+    return out
+
+
+def _bash_change(cmd: str, cwd: str) -> Change:
+    """Bash: write targets from the classifier, and for a command it cannot see into (2611.37500: a denied edit
+    redone through `python fix.py`; 2611.19764: harmless tools chained through a workspace file) the paths the
+    command and the script it runs name. A run script under 64 KB is read once at PreToolUse; no session state."""
+    c = classify(cmd)
+    ch = Change(tool="Bash", text=cmd, command=cmd, targets=list(c.paths))
+    if c.verdict == NO_SOURCE_WRITE or c.paths:
+        return ch
+    mentions = _path_tokens(cmd, cwd)
+    scripts: list[str] = []
+    for m in _RUNS_FILE.finditer(cmd):
+        f = m.group("f")
+        body = _read_text(_abs(f, cwd), MAX_SCRIPT_BYTES)
+        if body is None:
+            continue
+        if re.search(r'\bgit\s+apply\b|\bpatch\b', m.group(0)):
+            # a patch file's +++/--- lines are the files it writes: real targets, like a redirect's
+            ch.targets += sorted({_rel(p, cwd) for p in _PATCH_TARGET.findall(body) if p != "/dev/null"})
+        mentions += _path_tokens(body, cwd)
+        scripts.append(f"# {f}\n{body}")
+    ch.mentions = sorted(set(mentions) - set(ch.targets))
+    ch.script = "\n".join(scripts)[:MAX_SCRIPT_BYTES]
+    return ch
+
+
+def _with_before(ch: Change, cwd: str, edits: list[tuple[str, str, bool]] | None) -> Change:
+    """Fill before/after for whole-file falsifier counts (2611.29916: rules are often broken by older code on the
+    day they are written). Any doubt leaves them None, which keeps the new-text-only rule."""
+    if not ch.path:
+        return ch
+    ap = _abs(ch.path, cwd)
+    if edits is None:  # Write
+        if not ap.exists():
+            ch.before, ch.after = "", ch.text
+            return ch
+        before = _read_text(ap, MAX_BEFORE_BYTES)
+        if before is not None:
+            ch.before, ch.after = before, ch.text
+        return ch
+    before = _read_text(ap, MAX_BEFORE_BYTES)
+    if before is None:
+        return ch
+    after = before
+    for old, new, replace_all in edits:
+        if not old or old not in after:
+            return ch
+        after = after.replace(old, new) if replace_all else after.replace(old, new, 1)
+    ch.before, ch.after = before, after
+    return ch
+
+
 def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> Change:
     ti = tool_input or {}
     if tool == "Bash":
-        cmd = str(ti.get("command", ""))
-        return Change(tool=tool, text=cmd, command=cmd)
+        return _bash_change(str(ti.get("command", "")), cwd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
     if tool == "Write":
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
-        return Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())
+        ch = Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())
+        return _with_before(ch, cwd, None)
     if tool == "Edit":
-        return Change(tool=tool, path=path, text=str(ti.get("new_string", "")))
+        old = str(ti.get("old_string", ""))
+        ch = Change(tool=tool, path=path, text=str(ti.get("new_string", "")), replaced=old)
+        return _with_before(ch, cwd, [(old, ch.text, bool(ti.get("replace_all")))])
     if tool == "MultiEdit":
-        edits = ti.get("edits") or []
-        return Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits if isinstance(e, dict)))
+        edits = [e for e in (ti.get("edits") or []) if isinstance(e, dict)]
+        ch = Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits),
+                    replaced="\n".join(str(e.get("old_string", "")) for e in edits))
+        return _with_before(ch, cwd, [(str(e.get("old_string", "")), str(e.get("new_string", "")), bool(e.get("replace_all")))
+                                      for e in edits])
     if tool == "NotebookEdit":
         return Change(tool=tool, path=path, text=str(ti.get("new_source", "")))
     return Change(tool=tool, path=path, text="")
@@ -163,9 +269,7 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     if entry.scope.tools and change.tool not in entry.scope.tools:
         return False
     if entry.scope.paths:
-        targets = [change.path] if change.path else []
-        if change.tool == "Bash":
-            targets = classify(change.command).paths
+        targets = change.write_targets() + (change.mentions if change.tool == "Bash" else [])
         if not targets:
             return False
         return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
@@ -178,14 +282,21 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
     for f in entry.falsifiers:
         kind = f.get("kind")
         try:
-            if kind == "diff_regex_forbidden" and change.text and re.search(f["pattern"], change.text, re.MULTILINE):
+            if kind == "diff_regex_forbidden" and change.before is not None and change.after is not None:
+                # whole-file count: a change trips only if it adds matches, so keeping legacy code that predates the
+                # rule is not a violation, and an Edit whose old/new boundary forms the match is (review 2026-11-30)
+                n0 = len(re.findall(f["pattern"], change.before, re.MULTILINE))
+                n1 = len(re.findall(f["pattern"], change.after, re.MULTILINE))
+                if n1 > n0:
+                    trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} added to {change.path} "
+                                                      f"({n1 - n0} new; the file had {n0})"))
+            elif kind == "diff_regex_forbidden" and change.text and re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
             elif kind == "diff_regex_required" and change.tool == "Write" and change.is_new_file \
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
             elif kind == "path_glob_forbidden":
-                paths = [change.path] if change.path else (classify(change.command).paths if change.tool == "Bash" else [])
-                for p in paths:
+                for p in change.write_targets():
                     if _match_glob(p, f["glob"]):
                         trips.append(Trip(entry.id, kind, f"path {p} matches forbidden glob {f['glob']}"))
             elif kind == "path_glob_required_with" and change.tool == "Write" and change.is_new_file and change.path \
@@ -327,8 +438,15 @@ class GatePipeline:
             planned["file"] = change.path
         if change.tool == "Bash":
             planned["command"] = change.command[:max_chars]
+            if change.script:
+                planned["script_it_runs"] = change.script[:max_chars]
         else:
             planned["diff"] = change.text[:max_chars]
+            if change.replaced:
+                # the text being replaced, so a model can tell kept legacy code from code this change adds
+                planned["replaces"] = change.replaced[:max_chars]
+            elif change.tool == "Write" and change.before:
+                planned["file_before"] = change.before[:max_chars]
             if change.is_new_file:
                 planned["new_file"] = True
         return {"decision": {"id": entry.id, "type": entry.type, "statement": entry.statement,
@@ -601,8 +719,6 @@ class GatePipeline:
         trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
             Trip(eid, "model", (res.advisor or {}).get("reason") or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}")
             for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
-        citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
-        res.reason = citation
         enforce = bool(self.g.get("enforce", True))
         user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
@@ -618,8 +734,13 @@ class GatePipeline:
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
+            # no recovery hint on a deny (2611.37500: one hint sentence next to a denial raised bypass from 3-30% to
+            # 46-100%; removing it from denials alone cut high-risk bypass 63% -> 18%). The advisor's next step can
+            # name another route to the denied effect; the citation still says to revise or supersede.
+            res.reason = format_citation(by_id, trips_for_citation)
         else:
             res.decision = "advisory"
+            res.reason = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
             if capped:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:

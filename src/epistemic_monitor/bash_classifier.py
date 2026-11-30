@@ -6,7 +6,9 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -59,6 +61,58 @@ def _is_non_source(path: str) -> bool:
     return bool(_NON_SOURCE_PREFIX.match(path) or _SOURCE_EXCLUDE.search(path) or path == "/dev/null")
 
 
+_SEGMENT_SPLIT = re.compile(r'\s*(?:&&|\|\||;|\||\n)\s*')
+_WRITE_CALL = re.compile(r'\b(?:open|Path|writeFileSync|writeFile|appendFileSync)\(\s*([\'"])([^\'"]+)\1')
+
+
+def _argv(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=False)
+    except ValueError:
+        return segment.split()
+
+
+def _target_args(command: str) -> list[str]:
+    """Write targets of rules whose regex has no path group (review 2026-11-30, 2611.37500): `sed -i`,
+    `perl -i`, `git checkout -- p` / `git restore p`, and the quoted path of an inline `python -c` /
+    `node -e` write. Without them a path-scoped entry never saw these commands at all."""
+    out: list[str] = []
+    for seg in _SEGMENT_SPLIT.split(command):
+        argv = _argv(seg)
+        while argv and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*|sudo|env|command|nice|time', argv[0]):
+            argv = argv[1:]
+        if not argv:
+            continue
+        prog = os.path.basename(argv[0])
+        rest = argv[1:]
+        if prog in ("sed", "perl") and any(a.startswith("-") and not a.startswith("--") and "i" in a[1:] for a in rest):
+            script_given = False
+            skip = False
+            positional: list[str] = []
+            for a in rest:
+                if skip:
+                    skip = False
+                    continue
+                if a in ("-e", "-f", "--expression", "--file"):
+                    script_given, skip = True, True
+                    continue
+                if a.startswith("-"):
+                    if prog == "perl" and "e" in a[1:]:
+                        script_given, skip = True, True
+                    continue
+                positional.append(a)
+            out += positional if script_given else positional[1:]
+        elif prog == "git" and rest and rest[0] in ("checkout", "restore"):
+            if "--" in rest:
+                out += rest[rest.index("--") + 1:]
+            elif rest[0] == "restore":
+                out += [a for a in rest[1:] if not a.startswith("-")]
+        elif re.fullmatch(r'python3?(\.\d+)?|node', prog) and any(a in ("-c", "-e") for a in rest):
+            for m in _WRITE_CALL.finditer(seg):
+                out.append(m.group(2))
+    return [p for p in out if p and not p.startswith("-")]
+
+
 def classify(command: str) -> Classification:
     hits: list[str] = []
     paths: list[str] = []
@@ -71,6 +125,8 @@ def classify(command: str) -> Classification:
             if p:
                 paths.append(p)
     if hits:
+        if {"sed_inplace", "perl_inplace", "git_worktree", "py_write", "node_write"} & set(hits):
+            paths += [p for p in _target_args(command) if not _is_non_source(p)]
         return Classification(WRITES_SOURCE, sorted(set(hits)), sorted(set(paths)))
     if _OPAQUE.search(command) and not _READONLY.match(command):
         return Classification(UNKNOWN, ["opaque"], [])
