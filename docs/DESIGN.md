@@ -876,3 +876,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-11-30): detour routes around a deny, whole-file falsifier counts
+
+From `docs/RESEARCH-2026-11-30.md` (2611.37500, 2611.19764, 2611.29916). A deny's citation does not include the
+advisor's `next_step`. Advisories do, and the advisor's `reason` must not name another route. The classifier reports
+the write targets of `sed -i`, `perl -i`, `git checkout … --` / `git restore`, and inline `python -c` /
+`node -e` writes. For an opaque Bash command, or one with no write paths, the paths named by the command and by the
+script it runs (read once, ≤64 KB) are `mentions`. Mentions bring path-scoped entries into scope for the model tiers
+and never trip a falsifier. A patch's `+++`/`---` paths are write targets. `diff_regex_forbidden` on
+Edit/MultiEdit/Write trips only when the whole file's match count goes up (before from disk ≤1 MB, after from
+applying the edits). When either side is unknown it falls back to matching the new text. The model tiers get
+`replaces` / `file_before` and `script_it_runs`.
