@@ -149,7 +149,8 @@ class LedgerStore:
             if old is not None and old.scope.paths:
                 new_paths = set(new.scope.paths) if new is not None else set()
                 for e in self.active_entries():
-                    if e.id in orphaned or e.id == ev.get("new") or e.id == old.id or not e.scope.paths:
+                    if e.id in orphaned or e.id == ev.get("new") or e.id == old.id or not e.scope.paths \
+                            or e.id in (ev.get("spare") or ()):
                         continue
                     shared = set(e.scope.paths) & set(old.scope.paths)
                     if shared and not (shared <= new_paths and new is not None):
@@ -249,7 +250,8 @@ class LedgerStore:
                 groups.append(group)
         return groups
 
-    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "") -> bool:
+    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "",
+                  spare: list[str] | None = None) -> bool:
         """Apply the authority rule (DESIGN §3): a user-provenance entry can only be
         superseded with ``by="user"``. Returns False when refused."""
         old = self.get_entry(old_id)
@@ -259,8 +261,10 @@ class LedgerStore:
             self.log_intervention({"kind": "supersede_refused", "entry": old_id, "by": by,
                                    "reason": reason, "session_id": session_id})
             return False
-        self._apply_event({"event": "supersede", "old": old_id, "new": new_id, "reason": reason,
-                           "by": by, "session_id": session_id})
+        ev = {"event": "supersede", "old": old_id, "new": new_id, "reason": reason, "by": by, "session_id": session_id}
+        if spare:
+            ev["spare"] = sorted({x for x in spare if x and x != old_id})
+        self._apply_event(ev)
         return True
 
     def set_embedding(self, entry_id: str, embedding: list[float]) -> None:

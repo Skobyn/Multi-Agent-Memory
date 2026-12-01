@@ -354,8 +354,8 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
     write_status(cfg, _session(payload))
     if source == "compact" and cfg.pinned_path.exists():
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
-    if not active:
-        return None
+    if not active and not store.needs_review():
+        return None  # with nothing active the review list can still matter: a reversal may have left only it
     if cfg.get("drift", "enabled", False):
         from .drift import drift_check
         drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=_session(payload))

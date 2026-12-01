@@ -51,3 +51,35 @@ def test_classification(command, expected):
 def test_paths_are_reported():
     c = classify("cp templates/mongo_client.py src/db/client.py")
     assert "src/db/client.py" in c.paths and "copy_move" in c.rules
+
+
+# --- write targets the rule regexes cannot capture (review 2026-12-01) -----------------------------------------
+import pytest  # noqa: E402
+
+from epistemic_monitor.bash_classifier import target_paths  # noqa: E402
+
+
+@pytest.mark.parametrize("cmd,paths", [
+    ('sed -i "s/pymongo/psycopg/" src/db/client.py', ["src/db/client.py"]),
+    ("sed -i.bak -e s/a/b/ -e s/c/d/ a.py ./b.py", ["a.py", "b.py"]),
+    ("sed -Ei s/a/b/ x.py", ["x.py"]),
+    ("sed --in-place=.bak s/a/b/ src/y.py", ["src/y.py"]),
+    ("sed -f fix.sed -i src/q.py", ["src/q.py"]),
+    ("perl -pi -e 's/foo/bar/' src/app.py", ["src/app.py"]),
+    ("perl -i.save -pe 's/x/y/' src/a.py", ["src/a.py"]),
+    ('python3 -c "open(\'src/db/client.py\',\'w\').write(\'x\')"', ["src/db/client.py"]),
+    ("node -e \"require('fs').writeFileSync('lib/x.js','y')\"", ["lib/x.js"]),
+    ("git checkout HEAD -- src/a.py src/b.py", ["src/a.py", "src/b.py"]),
+    ("git restore -s main src/c.py", ["src/c.py"]),
+    ("cd repo && FOO=1 sed -i s/a/b/ src/x.py", ["src/x.py"]),
+])
+def test_write_targets(cmd, paths):
+    r = classify(cmd)
+    assert r.verdict == "writes_source" and r.paths == sorted(paths)
+
+
+@pytest.mark.parametrize("cmd", ["sed -n 1p src/x.py", "sed -ne 1p src/x.py", "perl -ne 'print' src/a.py",
+                                 "git checkout main", "sed -i s/a/b/ /tmp/scratch.py"])
+def test_no_spurious_targets(cmd):
+    assert classify(cmd).paths == []
+    assert target_paths("sed -n 1p src/x.py") == []
