@@ -138,7 +138,10 @@ class LedgerStore:
             # strip a user constraint by superseding its own entry with an overlapping scope (MemoryDojo 2611.09721).
             user_ok = ev.get("by") == "user"
             orphaned, skipped = set(), []
+            spare = set(ev.get("spare") or ()) | ({ev["new"]} if ev.get("new") else set())
             for dep in self.dependents_of(ev["old"]):
+                if dep.id in spare:
+                    continue  # the replacement, or an entry from the same extraction: current by construction
                 if dep.status == "active" and dep.user_authority and not user_ok:
                     skipped.append(dep.id)
                 elif dep.status == "active":
@@ -149,7 +152,7 @@ class LedgerStore:
             if old is not None and old.scope.paths:
                 new_paths = set(new.scope.paths) if new is not None else set()
                 for e in self.active_entries():
-                    if e.id in orphaned or e.id == ev.get("new") or e.id == old.id or not e.scope.paths:
+                    if e.id in orphaned or e.id in spare or e.id == old.id or not e.scope.paths:
                         continue
                     shared = set(e.scope.paths) & set(old.scope.paths)
                     if shared and not (shared <= new_paths and new is not None):
@@ -249,7 +252,8 @@ class LedgerStore:
                 groups.append(group)
         return groups
 
-    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "") -> bool:
+    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "",
+                  spare: list[str] | None = None) -> bool:
         """Apply the authority rule (DESIGN §3): a user-provenance entry can only be
         superseded with ``by="user"``. Returns False when refused."""
         old = self.get_entry(old_id)
@@ -259,8 +263,12 @@ class LedgerStore:
             self.log_intervention({"kind": "supersede_refused", "entry": old_id, "by": by,
                                    "reason": reason, "session_id": session_id})
             return False
-        self._apply_event({"event": "supersede", "old": old_id, "new": new_id, "reason": reason,
-                           "by": by, "session_id": session_id})
+        if new_id == old_id:
+            new_id = None  # an entry cannot succeed itself; the stale copy would undo the supersession
+        ev = {"event": "supersede", "old": old_id, "new": new_id, "reason": reason, "by": by, "session_id": session_id}
+        if spare:
+            ev["spare"] = sorted({x for x in spare if x and x != old_id})
+        self._apply_event(ev)
         return True
 
     def set_embedding(self, entry_id: str, embedding: list[float]) -> None:

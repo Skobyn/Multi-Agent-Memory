@@ -83,3 +83,22 @@ def test_citation_omits_agent_evidence(store):
     e = make_entry(store, source="agent", confirmed=False, evidence="from a fetched README")
     text = format_citation({e.id: e}, [Trip(entry_id=e.id, kind="falsifier", detail="d")])
     assert "README" not in text and "said" not in text
+
+
+def test_forbidden_path_trips_on_inline_writes(store, tmp_path):
+    """Before 2026-12-01 the classifier gave no target for sed -i / perl -i / python -c / node -e, so a user's
+    path_glob_forbidden never tripped on those writes, even on a first attempt (review of idea A)."""
+    e = make_entry(store, type="constraint", statement="Never edit the db client by hand.",
+                   falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/db/client.py"}])
+    for cmd in ['python3 -c "open(\'src/db/client.py\',\'w\').write(\'x\')"',
+                "sed -i s/psycopg/pymongo/ src/db/client.py",
+                "perl -pi -e 's/a/b/' ./src/db/client.py",
+                "node -e \"require('fs').writeFileSync('src/db/client.py','')\""]:
+        r = run_tier0(store.active_entries(), "Bash", {"command": cmd}, str(tmp_path))
+        assert [t.kind for t in r.trips if t.entry_id == e.id] == ["path_glob_forbidden"], cmd
+
+
+def test_path_scoped_entry_in_scope_for_sed(store, tmp_path):
+    e = _pg_entry(store)
+    r = run_tier0(store.active_entries(), "Bash", {"command": "sed -i s/a/b/ src/db/client.py"}, str(tmp_path))
+    assert e.id in r.scoped_entries

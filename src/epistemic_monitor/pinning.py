@@ -78,7 +78,8 @@ def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_
 
 
 def render_briefing(entries: list[Entry], orphaned: list[Entry], max_entries: int, max_chars: int) -> str:
-    text = render_pinned(entries, None, max_entries, max_chars - 600, title="Session briefing: active decisions")
+    text = render_pinned(entries, None, max_entries, max_chars - 600, title="Session briefing: active decisions") \
+        if entries else "## Session briefing: no active decisions\n"
     if orphaned:
         lines = ["", "### Needs review: decisions whose premise was superseded",
                  "Confirm each with `/ledger resolve <id> --keep` or retire it with `/ledger resolve <id> --retire` (a user entry also needs `--by user`, only at the user's request)."]

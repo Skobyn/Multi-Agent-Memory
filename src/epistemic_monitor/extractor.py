@@ -61,7 +61,8 @@ For each entry give:
 Reply with ONLY a JSON object:
 {"entries":[{"type":"decision","statement":"...","rationale":"...","source":"user","evidence":"...","turn_uuid":"...",
              "scope":{"paths":[],"tools":[],"topics":[]},"falsifiers":[],"depends_on":[],"confidence":0.9}],
- "supersedes":[{"old":"D-0001","reason":"...","by":"user|agent","evidence":"short verbatim quote of the user's words"}]}
+ "supersedes":[{"old":"D-0001","reason":"...","by":"user|agent","evidence":"short verbatim quote of the user's words",
+                "replaced_by":<0-based index in "entries" of the replacement entry, or null>}]}
 At most 10 entries. Empty lists are fine. No prose.
 
 Turn boundaries: a turn starts only at a label in the first column, "[user <uuid>]:", "[assistant <uuid>]:" or
@@ -322,7 +323,8 @@ class Extractor:
         normalized_active = {_normalize(e.statement): e for e in active}
         candidates = data.get("entries") if isinstance(data, dict) else None
         new_statements: list[str] = []
-        for c in candidates or []:
+        added_at: dict[int, Entry] = {}  # index in the model's "entries" list -> entry added from it in this run
+        for ci, c in enumerate(candidates or []):
             if not isinstance(c, dict):
                 result.rejected += 1
                 continue
@@ -436,6 +438,7 @@ class Extractor:
                                              "statement": statement[:120], "session_id": session_id, "evidence": evidence[:200],
                                              "demoted": demoted})
             result.added.append(entry)
+            added_at[ci] = entry
             new_statements.append(norm)
             known_ids.add(entry.id)
         for s in (data.get("supersedes") if isinstance(data, dict) else None) or []:
@@ -462,7 +465,14 @@ class Extractor:
                 by = "agent"  # claimed user words that match nothing the user wrote as their own: no user authority
                 self.store.log_intervention({"kind": "supersede_evidence_unverified", "old": s["old"],
                                              "session_id": session_id, "evidence": str(s.get("evidence", ""))[:200]})
-            ok = self.store.supersede(s["old"].strip().upper(), None, str(s.get("reason", ""))[:300], by=by, session_id=session_id)
+            old_id = s["old"].strip().upper()
+            # the replacement may come from an earlier chunk of the same run: every entry this run added is a
+            # candidate, the model's replaced_by index only names one from this reply (review 2026-12-01)
+            successor = _successor(self.store.get_entry(old_id), s.get("replaced_by"), added_at, result.added)
+            # entries this run added were extracted from the very text that retired the old entry, so they are current
+            # by construction: the cascade must not mark them unknown_current or orphaned
+            ok = self.store.supersede(old_id, successor.id if successor else None, str(s.get("reason", ""))[:300], by=by,
+                                      session_id=session_id, spare=[e.id for e in result.added])
             result.superseded.append({"old": s["old"], "by": by, "ok": ok})
 
     def _embed(self, text: str) -> list[float] | None:
@@ -510,3 +520,24 @@ class Extractor:
             if other == norm or (len(words) >= 4 and ow and len(words & ow) / len(words | ow) >= self.text_dedup_jaccard):
                 return e
         return None
+
+
+def _scopes_overlap(a: Entry, b: Entry) -> bool:
+    pa, pb = a.scope.paths, b.scope.paths
+    if pa or pb:
+        return bool(pa and pb) and any(x == y or fnmatch.fnmatch(x, y) or fnmatch.fnmatch(y, x) for x in pa for y in pb)
+    ta, tb = {t.lower() for t in a.scope.topics}, {t.lower() for t in b.scope.topics}
+    return bool(ta & tb)  # no paths on either side: only a shared topic links them, never two empty scopes
+
+
+def _successor(old: Entry | None, replaced_by: Any, added_at: dict[int, Entry], run_added: list[Entry]) -> Entry | None:
+    """The entry this run added to replace ``old``: the one the model named by index in this reply, else the only
+    entry added in this run with the same type and an overlapping scope. Never ``old`` itself. None when there is no
+    unambiguous replacement (a bare retraction): the supersession is then recorded without a successor, as before."""
+    if old is None:
+        return None
+    if isinstance(replaced_by, int) and not isinstance(replaced_by, bool) and replaced_by in added_at \
+            and added_at[replaced_by].id != old.id:
+        return added_at[replaced_by]
+    same = [e for e in run_added if e.id != old.id and e.type == old.type and _scopes_overlap(e, old)]
+    return same[0] if len(same) == 1 else None

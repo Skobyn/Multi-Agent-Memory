@@ -876,3 +876,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-01): reversals keep their replacement, inline-write targets
+
+From `docs/RESEARCH-2026-12-01.md` (2611.37500, 2611.34762). An extractor supersession links its successor: the
+entry named by `replaced_by` (an index into that reply's `entries`), else the only entry added in the same call
+with the old entry's type and an overlapping scope. The supersede event carries `spare`, the ids added in that
+call, and the same-scope cascade never marks them `unknown_current`. A bare retraction (SUPERSEDE line, CLI, MCP)
+cascades as before. SessionStart and `ledger_briefing` render when only review items remain. The Tier 0 Bash
+classifier extracts write targets for `sed -i` / `perl -i` operands, `open('f','w')` and `writeFile('f')` literals,
+and `git checkout -- <paths>` / `git restore <paths>`, only when a write rule already hit, with a leading `./`
+stripped. `entry_in_scope` and `path_glob_forbidden` therefore see those writes.
