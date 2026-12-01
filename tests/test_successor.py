@@ -94,3 +94,63 @@ def test_review_list_shown_with_no_active_entries(cfg, store):
     assert out and "Needs review" in json.dumps(out)
     text = json.dumps(mcp_server.call_tool("ledger_briefing", {}, cfg, store))
     assert "Needs review" in text and "no active entries" not in text
+
+
+# --- review of the finished diff (2026-12-01) ------------------------------------------------------------------
+TXT = "Switch to SQLite as the primary database instead of PostgreSQL."
+
+
+def test_replacement_from_an_earlier_chunk_is_linked(store):
+    make_entry(store, scope=DB)
+    turns = [Turn(uuid="u-9", kind=KIND_USER_TEXT, role="user", text=TXT + " " + "x" * 300),
+             Turn(uuid="u-10", kind=KIND_USER_TEXT, role="user", text=TXT + " " + "y" * 300)]
+    llm = FakeLLM([{"entries": [_sqlite()], "supersedes": []}, {"entries": [], "supersedes": [_sup()]}])
+    res = Extractor(store, llm, None, max_chars_per_call=400).run(turns, "s1")
+    assert res.calls == 2
+    new = res.added[0]
+    assert store.get_entry(new.id).status == "active" and store.get_entry("D-0001").superseded_by == new.id
+
+
+def test_replacement_that_depends_on_old_is_not_orphaned(store):
+    make_entry(store, scope=DB)
+    res = Extractor(store, FakeLLM([{"entries": [_sqlite(depends_on=["D-0001"])], "supersedes": [_sup()]}]),
+                    None).run(_turns(), "s1")
+    assert store.get_entry(res.added[0].id).status == "active"
+
+
+def test_superseding_an_entry_added_in_the_same_run_is_not_cancelled(store):
+    make_entry(store, scope=DB)
+    res = Extractor(store, FakeLLM([{"entries": [_sqlite()], "supersedes": [_sup(old="D-0002")]}]),
+                    None).run(_turns(), "s1")
+    assert res.superseded[0]["ok"] is True
+    d2 = store.get_entry("D-0002")
+    assert d2.status == "superseded" and d2.superseded_by is None and "D-0002" not in d2.supersedes
+
+
+def test_store_refuses_self_succession(store):
+    make_entry(store, scope=DB, source="agent", confirmed=False)
+    assert store.supersede("D-0001", "D-0001", "x", by="agent")
+    assert store.get_entry("D-0001").status == "superseded"
+
+
+def test_unrelated_pathless_entries_are_not_linked(store):
+    make_entry(store, statement="Use tabs for indentation.", scope={"paths": [], "tools": [], "topics": ["style"]})
+    data = {"entries": [_sqlite(scope={"paths": [], "tools": [], "topics": ["db"]})],
+            "supersedes": [_sup(evidence="Switch to SQLite as the primary database")]}
+    res = Extractor(store, FakeLLM([data]), None).run(_turns(), "s1")
+    assert store.get_entry("D-0001").superseded_by is None
+    assert not store.get_entry(res.added[0].id).supersedes
+    # a shared topic links them
+    make_entry(store, statement="Use Redis for caching.", scope={"paths": [], "tools": [], "topics": ["cache"]})
+    old = store.active_entries()[-1].id
+    data = {"entries": [_sqlite(statement="Use memcached for caching.", scope={"paths": [], "tools": [], "topics": ["Cache"]})],
+            "supersedes": [_sup(old=old, evidence="Switch to SQLite as the primary database")]}
+    res = Extractor(store, FakeLLM([data]), None).run(_turns(), "s1")
+    assert store.get_entry(old).superseded_by == res.added[0].id
+
+
+def test_briefing_with_only_review_items_has_no_empty_active_header(store):
+    from epistemic_monitor.pinning import render_briefing
+    make_entry(store, type="constraint", statement="Keep connection pooling enabled in the db client.", scope=DB)
+    text = render_briefing([], store.active_entries(), 25, 10000)
+    assert "no active decisions" in text and "Needs review" in text and "not overridable" not in text

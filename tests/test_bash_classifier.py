@@ -83,3 +83,38 @@ def test_write_targets(cmd, paths):
 def test_no_spurious_targets(cmd):
     assert classify(cmd).paths == []
     assert target_paths("sed -n 1p src/x.py") == []
+
+
+@pytest.mark.parametrize("cmd,paths", [
+    ("sed -i 's/x/y/g;s/a/b/' src/a.py", ["src/a.py"]),
+    ("sed -i 's/a\\|b/c/' src/a.py", ["src/a.py"]),
+    ("sed -i 's/a&b/c/' src/a.py", ["src/a.py"]),
+    ("perl -pi.save -e 's/a/b/' f.py", ["f.py"]),
+    ("perl -0pi -e 's/a/b/' g.py", ["g.py"]),
+    ("sed -i '' 's/a/b/' f.py", ["f.py"]),
+    ("sed -i -l 80 s/a/b/ f.py", ["f.py"]),
+    ("sed -ni 's/a/b/p' h.py", ["h.py"]),
+    ("sudo -u me sed -i s/a/b/ f.py", ["f.py"]),
+    ("env -i sed -i s/a/b/ f.py", ["f.py"]),
+    ("time -p sed -i s/a/b/ f.py", ["f.py"]),
+])
+def test_write_targets_review(cmd, paths):
+    assert classify(cmd).paths == sorted(paths)
+
+
+@pytest.mark.parametrize("cmd", [
+    'git commit -m "docs: never run; sed -i s/x/y/ migrations/001.sql by hand"',
+    "cat > /tmp/notes.md <<'EOF'\nsed -i s/a/b/ src/z.py\nEOF",
+    "sed -i s/a/b/ $(git ls-files)",
+    "git checkout -- .",
+])
+def test_no_targets_from_quotes_heredocs_or_expansions(cmd):
+    assert classify(cmd).paths == []
+
+
+def test_long_commands_stay_fast():
+    import time
+    t = time.monotonic()
+    classify("sed -i " + "a;" * 50000 + " f")
+    classify("x " * 50000)
+    assert time.monotonic() - t < 2
