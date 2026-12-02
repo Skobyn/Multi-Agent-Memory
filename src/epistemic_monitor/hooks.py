@@ -28,7 +28,7 @@ from .extractor import Extractor
 from .calibration import load_calibration
 from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
-from .pinning import render_briefing, render_pinned, render_pinned_ex
+from .pinning import rank_entries, render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
                          rows_to_turns)
@@ -567,7 +567,9 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     result = pipeline.evaluate(tool, payload.get("tool_input") or {}, sid, history, slice_text, last_advice)
     # record this call in the session's tool history (for structural signals and process-order falsifiers)
     ch = result.change
-    history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
+    # 2000, not 300: process falsifiers match `prior_pattern` against this text, and a long `cd ... && source ... &&
+    # python -m pytest` cut at 300 lost the step it ran, so the commit after it was denied
+    history.append({"tool": tool, "path": ch.path, "command": ch.command[:2000], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
     if result.advisor and result.advisor.get("next_step"):
@@ -676,7 +678,10 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
             dm = _dm_for(cfg, store)
             if dm is not None:
                 try:
-                    p, ms = behavior_watch(active, calls, dm)
+                    # pin order: active_entries() is ordered by id, so a plain cut kept C-/D- entries and dropped the
+                    # user's R- process steps, the skipped-step case this watch exists for
+                    p, ms = behavior_watch(rank_entries(active, _repinned_ids(cfg)), calls, dm,
+                                           int(cfg.get("pinning", "max_entries", 25)))
                     record.update(behavior_watch_p=round(p, 3), behavior_watch_ms=ms)
                     if p >= float(cfg.get("audit", "behavior_watch_threshold", 0.6)):
                         pinned = cfg.pinned_path.read_text(encoding="utf-8") if cfg.pinned_path.exists() else write_pinned(cfg, store)

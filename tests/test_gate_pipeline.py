@@ -212,3 +212,53 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+def _stale_entry(store):
+    return make_entry(store, type="process", statement="Run pytest before every commit.", scope={"tools": ["Bash"]},
+                      falsifiers=[{"kind": "command_requires_prior", "pattern": r"git\s+commit", "prior_pattern": r"pytest", "window": 20}])
+
+
+def test_write_after_prior_step_leaves_process_entry_to_the_models(cfg, store):
+    # BTAE (2611.40640): a test run from before the code changed is not evidence for the commit that follows it.
+    e = _stale_entry(store)
+    dm = FakeDM(default=0.95)
+    pipe = GatePipeline(store, cfg, dm=dm, llm=None)
+    pytest_row = {"tool": "Bash", "command": "pytest -q", "decision": "allow"}
+    edit_row = {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}
+    sed_row = {"tool": "Bash", "path": "", "command": "sed -i s/a/b/ src/foo.py", "mutating": True, "decision": "allow"}
+    for i, hist in enumerate(([pytest_row, edit_row], [pytest_row, sed_row])):
+        res = pipe.evaluate("Bash", {"command": "git commit -am x"}, f"s{i}", history=hist)
+        # stale: not cleared, and not a hard trip either; the model sees it (and denies here, being user-backed)
+        assert e.id not in res.cleared and res.trips == [] and e.id in res.flagged, hist
+    # the edit came before the test run: fresh
+    res = pipe.evaluate("Bash", {"command": "git commit -am x"}, "s9", history=[edit_row, pytest_row])
+    assert res.cleared == [e.id] and res.decision == "allow"
+
+
+def test_writes_that_do_not_change_the_project_keep_the_prior_step_fresh(cfg, store):
+    e = _stale_entry(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    pytest_row = {"tool": "Bash", "command": "pytest -q", "decision": "allow"}
+    for i, row in enumerate(({"tool": "Write", "path": "/tmp/scratch/notes.md", "mutating": True, "decision": "allow"},
+                             {"tool": "Write", "path": "../other/x.py", "mutating": True, "decision": "allow"},
+                             {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "deny"},
+                             {"tool": "Bash", "command": "git add -A", "mutating": False, "decision": "allow"})):
+        res = pipe.evaluate("Bash", {"command": "git commit -m x"}, f"t{i}", history=[pytest_row, row])
+        assert res.cleared == [e.id], row
+    # a later test run after the write makes it fresh again
+    edit_row = {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}
+    res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "t9", history=[pytest_row, edit_row, pytest_row])
+    assert res.cleared == [e.id]
+
+
+def test_advisor_sees_which_recent_calls_wrote(cfg, store):
+    e = _stale_entry(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "run pytest again", "reason": "edited after tests"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    hist = [{"tool": "Bash", "command": "pytest -q", "decision": "allow"},
+            {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}]
+    pipe.evaluate("Bash", {"command": "git commit -m x"}, "a1", history=hist)
+    import json as _json
+    calls = _json.loads(llm.calls[0][1])["recent_tool_calls_this_session"]
+    assert calls[-1]["writes"] is True and "writes" not in calls[0]

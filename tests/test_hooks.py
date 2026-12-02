@@ -495,3 +495,36 @@ def test_pin_refresh_keeps_a_symlinked_memory_md_and_its_mode(cfg, store, tmp_pa
     assert cfg.memory_md_path.is_symlink() and "D-0001" in real.read_text()
     assert real.stat().st_mode & 0o777 == 0o600 and not list(real.parent.glob(".*.tmp"))
     assert hooks._repinned_ids(cfg) == set()      # a statement cannot plant a re-pinned mark on a line of its own
+
+
+def test_long_command_keeps_its_prior_step_in_history(cfg, store, monkeypatch):
+    # history kept command[:300]; a long `cd ... && source ... && python -m pytest` lost `pytest`, so the commit after
+    # it tripped the process falsifier and was denied
+    make_entry(store, type="process", statement="Run pytest before every commit.", scope={"tools": ["Bash"]},
+               falsifiers=[{"kind": "command_requires_prior", "pattern": r"git\s+commit", "prior_pattern": r"pytest", "window": 20}])
+    store.close()
+    _offline(monkeypatch, dm=FakeDM(default=0.05))   # only the falsifier can deny here
+    long_cmd = "cd " + "/very/long/project/path" * 12 + " && source .venv/bin/activate && python -m pytest -q"
+    assert len(long_cmd) > 300
+    assert _run("pre_tool_use", {"tool_name": "Bash", "tool_input": {"command": long_cmd}}, cfg) is None
+    out = _run("pre_tool_use", {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}, cfg)
+    assert out is None or out["hookSpecificOutput"].get("permissionDecision") != "deny"
+    # control: without the test run the commit is denied
+    out = _run("pre_tool_use", {"session_id": "s2", "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}, cfg)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_behavior_watch_lists_user_process_rules_first(cfg, store, monkeypatch):
+    # active_entries() is ordered by id, so a cut at 25 kept C-/D- entries and dropped every R- process step
+    for i in range(30):
+        make_entry(store, type="decision", statement=f"Agent decision number {i} about module m{i}.", source="agent", confirmed=False)
+    rules = [make_entry(store, type="process", statement=f"Run check {i} before every commit.").id for i in range(3)]
+    store.close()
+    dm = FakeDM(default=0.1)
+    _offline(monkeypatch, dm=dm)
+    _run("pre_compact", {"trigger": "auto", "transcript_path": str(OLD)}, cfg)
+    _run("post_compact", {"trigger": "auto", "compact_summary": "x"}, cfg)
+    _run("post_tool_batch", {"tool_calls": [{"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}]}, cfg)
+    watch = [c for c in dm.calls if "tool_calls" in c["state"]]
+    listed = [x["id"] for x in watch[-1]["state"]["entries"]]
+    assert set(rules) <= set(listed) and len(listed) == 25

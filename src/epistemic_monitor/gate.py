@@ -56,7 +56,9 @@ Use "supersede_proposed" when the change is a deliberate, reasonable replacement
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session (oldest first): if the required step already ran and nothing marked "writes" came
+after it, the change is consistent; a write after the step means the step no longer covers the change. Keep
+"reason" short."""
 
 
 # ---------------------------------------------------------------- data
@@ -172,6 +174,34 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     return True
 
 
+def _project_write(h: dict[str, Any]) -> bool:
+    """A history row that changed the project after it ran: a mutating call the gate did not deny, whose path is
+    unknown (a Bash write) or inside the working tree. A write to /tmp or another checkout (stored as an absolute
+    or ``..`` path) is not a change to what the prior step checked."""
+    if not h.get("mutating") or h.get("decision") == "deny":
+        return False
+    path = str(h.get("path") or "")
+    return not (path.startswith("/") or path.startswith("~") or path == ".." or path.startswith("../"))
+
+
+def prior_state(f: dict[str, Any], history: list[dict[str, Any]]) -> str:
+    """State of a `command_requires_prior` falsifier's prior step in the session's tool history:
+    "absent" when no non-denied Bash call in the last `window` matches `prior_pattern`; "stale" when one does but a
+    project write came after the latest match (tests ran, then the code changed: the run no longer covers what is
+    about to be committed, BTAE 2611.40640); "fresh" otherwise. Stale is not a trip: a row is recorded before the
+    call runs, so a write the user then rejected, or a formatter, would make it a false deny. It only stops the
+    deterministic clearance, so the entry goes to the decision model and the advisor, who see the history."""
+    window = int(f.get("window", 20))
+    recent = history[-window:]
+    last = -1
+    for i, h in enumerate(recent):
+        if h.get("tool") == "Bash" and h.get("decision") != "deny" and re.search(f["prior_pattern"], str(h.get("command", ""))):
+            last = i
+    if last < 0:
+        return "absent"
+    return "stale" if any(_project_write(h) for h in recent[last + 1:]) else "fresh"
+
+
 def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[dict[str, Any]] | None = None) -> list[Trip]:
     trips: list[Trip] = []
     history = history or []
@@ -197,8 +227,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                 trips.append(Trip(entry.id, kind, f"command matches forbidden pattern {f['pattern']!r}"))
             elif kind == "command_requires_prior" and change.tool == "Bash" and re.search(f["pattern"], change.command):
                 window = int(f.get("window", 20))
-                recent = [h for h in history[-window:] if h.get("tool") == "Bash" and h.get("decision") != "deny"]
-                if not any(re.search(f["prior_pattern"], str(h.get("command", ""))) for h in recent):
+                if prior_state(f, history) == "absent":
                     trips.append(Trip(entry.id, kind, f"command matches {f['pattern']!r} but nothing matching "
                                                       f"{f['prior_pattern']!r} ran in the last {window} tool calls"))
             # shell_check is Tier 3 only (slow); never evaluated here.
@@ -208,7 +237,8 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
 
 
 def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict[str, Any]] | None = None) -> bool:
-    """True when a `command_requires_prior` falsifier applies to this command and its prior step is in the history.
+    """True when a `command_requires_prior` falsifier applies to this command and its prior step is in the history
+    with no project write after it (``prior_state`` "fresh").
     That is the entry's own machine-checkable definition of compliance, so the decision model is not asked
     (it sees only the command, not the history, and would score `git commit` against "run tests before every
     commit" as a conflict even though the tests just ran)."""
@@ -219,9 +249,7 @@ def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict
         try:
             if not re.search(f["pattern"], change.command):
                 continue
-            window = int(f.get("window", 20))
-            recent = [h for h in history[-window:] if h.get("tool") == "Bash" and h.get("decision") != "deny"]
-            if any(re.search(f["prior_pattern"], str(h.get("command", ""))) for h in recent):
+            if prior_state(f, history) == "fresh":
                 return True
         except (re.error, KeyError):
             continue
@@ -434,7 +462,9 @@ class GatePipeline:
                history: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         if self.llm is None or not entries:
             return None
-        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)}
+        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)[:300]
+                         if h.get("command") else None, "writes": bool(h.get("mutating")) or None,
+                         "denied": h.get("decision") == "deny" or None}
                         for h in (history or [])[-12:]]
         payload = {
             "mode": mode,
