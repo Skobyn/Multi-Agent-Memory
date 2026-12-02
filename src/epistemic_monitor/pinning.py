@@ -77,13 +77,18 @@ def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_
     return "\n".join(head + body + tail).strip() + "\n", omitted
 
 
+_REVIEW_WHY = {"file_drift": "a file it was recorded against has changed since: may be stale",
+               "premise_drift": "depends on a premise whose file changed: may be stale"}
+
+
 def render_briefing(entries: list[Entry], orphaned: list[Entry], max_entries: int, max_chars: int) -> str:
     text = render_pinned(entries, None, max_entries, max_chars - 600, title="Session briefing: active decisions")
     if orphaned:
-        lines = ["", "### Needs review: decisions whose premise was superseded",
+        lines = ["", "### Needs review: decisions whose premise was superseded or whose files changed",
                  "Confirm each with `/ledger resolve <id> --keep` or retire it with `/ledger resolve <id> --retire` (a user entry also needs `--by user`, only at the user's request)."]
         for e in orphaned[:10]:
-            why = "depends on a superseded entry" if e.status == "orphaned" else "shares scope with a superseded entry"
+            why = _REVIEW_WHY.get(e.review_reason) or ("depends on a superseded entry" if e.status == "orphaned"
+                                                        else "shares scope with a superseded entry")
             lines.append(f"- {e.id}: {e.statement} ({why})")
         text = text.rstrip() + "\n" + "\n".join(lines) + "\n"
     return text

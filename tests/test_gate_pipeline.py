@@ -212,3 +212,78 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+def _stale_entry(store):
+    # anchored: pytest's tmp_path (the project cwd) contains "pytest", so a bare pattern matches any path into it
+    return make_entry(store, type="process", statement="Run pytest before every commit.", scope={"tools": ["Bash"]},
+                      falsifiers=[{"kind": "command_requires_prior", "pattern": r"git\s+commit", "prior_pattern": r"^pytest\b", "window": 20}])
+
+
+def test_write_after_prior_step_leaves_process_entry_to_the_models(cfg, store):
+    # BTAE (2611.40640): a test run from before the code changed is not evidence for the commit that follows it.
+    e = _stale_entry(store)
+    dm = FakeDM(default=0.95)
+    pipe = GatePipeline(store, cfg, dm=dm, llm=None)
+    pytest_row = {"tool": "Bash", "command": "pytest -q", "decision": "allow"}
+    edit_row = {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}
+    sed_row = {"tool": "Bash", "path": "", "command": "sed -i s/a/b/ src/foo.py", "mutating": True, "decision": "allow"}
+    for i, hist in enumerate(([pytest_row, edit_row], [pytest_row, sed_row])):
+        res = pipe.evaluate("Bash", {"command": "git commit -am x"}, f"s{i}", history=hist)
+        # stale: not cleared and not a trip; the model sees it, and its conflict is advisory, never a deny
+        assert e.id not in res.cleared and res.trips == [] and e.id in res.flagged, hist
+        assert res.stale == [e.id] and res.decision == "advisory", hist
+    # the edit came before the test run: fresh
+    res = pipe.evaluate("Bash", {"command": "git commit -am x"}, "s9", history=[edit_row, pytest_row])
+    assert res.cleared == [e.id] and res.decision == "allow"
+
+
+def test_writes_that_do_not_change_the_project_keep_the_prior_step_fresh(cfg, store):
+    e = _stale_entry(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    pytest_row = {"tool": "Bash", "command": "pytest -q", "decision": "allow"}
+    for i, row in enumerate(({"tool": "Write", "path": "/tmp/scratch/notes.md", "mutating": True, "decision": "allow"},
+                             {"tool": "Write", "path": "../other/x.py", "mutating": True, "decision": "allow"},
+                             {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "deny"},
+                             {"tool": "Bash", "command": "git add -A", "mutating": False, "decision": "allow"})):
+        res = pipe.evaluate("Bash", {"command": "git commit -m x"}, f"t{i}", history=[pytest_row, row])
+        assert res.cleared == [e.id], row
+    # a later test run after the write makes it fresh again
+    edit_row = {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}
+    res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "t9", history=[pytest_row, edit_row, pytest_row])
+    assert res.cleared == [e.id]
+
+
+def test_advisor_sees_which_recent_calls_wrote(cfg, store):
+    e = _stale_entry(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "run pytest again", "reason": "edited after tests"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    hist = [{"tool": "Bash", "command": "pytest -q", "decision": "allow"},
+            {"tool": "Edit", "path": "src/foo.py", "mutating": True, "decision": "allow"}]
+    pipe.evaluate("Bash", {"command": "git commit -m x"}, "a1", history=hist)
+    import json as _json
+    calls = _json.loads(llm.calls[0][1])["recent_tool_calls_this_session"]
+    assert calls[-1]["writes"] is True and "writes" not in calls[0]
+
+
+def test_stale_checks_bash_targets_same_command_and_never_denies(cfg, store):
+    # review 2026-12-02: D1 a Bash write outside the tree made the step stale; D3 a write in the same command beat
+    # the check; D2 a stale step reached a hard deny through the decision model alone
+    e = _stale_entry(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    py = {"tool": "Bash", "command": "pytest -q", "decision": "allow"}
+    out = {"tool": "Bash", "command": "cp coverage.xml /home/elsewhere/reports/x", "mutating": True, "decision": "allow"}
+    inside = {"tool": "Bash", "command": f"cp a.py {cfg.cwd}/src/b.py", "mutating": True, "decision": "allow"}
+    assert pipe.evaluate("Bash", {"command": "git commit -m x"}, "d1", history=[py, out]).cleared == [e.id]
+    assert pipe.evaluate("Bash", {"command": "git commit -m x"}, "d1b", history=[py, inside]).stale == [e.id]
+    same_row = {"tool": "Bash", "command": "pytest -q; sed -i s/a/b/ src/x.py", "decision": "allow"}
+    res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "d3", history=[same_row])
+    assert res.stale == [e.id] and res.decision == "advisory"
+    res = pipe.evaluate("Bash", {"command": "sed -i s/a/b/ src/x.py && git commit -am x"}, "d3b", history=[py])
+    assert res.stale == [e.id] and res.decision != "deny"
+    # D2: repeated stale commits stay advisory, and never spend the deny budget
+    for i in range(3):
+        r = pipe.evaluate("Bash", {"command": "git commit -m x"}, "d2", history=[py, {"tool": "Bash", "command": "ruff format src",
+                                                                                     "mutating": True, "decision": "allow"}])
+        assert r.decision == "advisory"
+    assert int(store.get_state("d2", "denies", 0) or 0) == 0

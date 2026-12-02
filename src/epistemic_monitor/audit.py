@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from .decision_model import DecisionModel, DecisionModelError
+from .pinning import is_hard
 from .schema import Entry
 
 ENTAILMENT_INSTRUCTIONS = ("Does the summary preserve this decision so that an agent that reads only the summary "
@@ -69,8 +70,12 @@ def dropped_by_entailment(scores: dict[str, float | None], threshold: float) -> 
 def behavior_watch(entries: list[Entry], tool_calls: list[dict[str, Any]], dm: DecisionModel,
                    max_entries: int = 25) -> tuple[float, int]:
     """Slipstream-style check of a post-compaction tool batch against the pinned entries.
-    Returns (p_conflict, latency_ms)."""
-    listed = [{"id": e.id, "type": e.type, "statement": e.statement} for e in entries[:max_entries]]
+    Returns (p_conflict, latency_ms). ``entries`` should come in pin order (``rank_entries``). The hard tier (user
+    constraints and process steps) is never cut, as in the pin block; other entries fill what is left of
+    ``max_entries``."""
+    hard = [e for e in entries if is_hard(e)]
+    rest = [e for e in entries if not is_hard(e)][:max(0, max_entries - len(hard))]
+    listed = [{"id": e.id, "type": e.type, "statement": e.statement} for e in hard + rest]
     calls = []
     for c in tool_calls[:12]:
         name = str(c.get("tool_name") or c.get("name") or "")

@@ -28,7 +28,7 @@ from .extractor import Extractor
 from .calibration import load_calibration
 from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
-from .pinning import render_briefing, render_pinned, render_pinned_ex
+from .pinning import rank_entries, render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
                          rows_to_turns)
@@ -344,8 +344,21 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
 
 
 # ---------------------------------------------------------------- session lifecycle
+def _drift(cfg: Config, store: LedgerStore, sid: str) -> list[str]:
+    """Re-check premise fingerprints (when enabled). A move rewrites pinned.md and the MEMORY.md mirror, which would
+    otherwise keep showing the stale premise as active until some other ledger change."""
+    if not cfg.get("drift", "enabled", False):
+        return []
+    from .drift import drift_check
+    moved = drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=sid)
+    if moved:
+        write_pinned(cfg, store)
+    return moved
+
+
 def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     source = str(payload.get("source", "startup"))
+    _drift(cfg, store, _session(payload))   # before the compact return: that path injects pinned.md as it stands
     active = store.active_entries()
     pending = [p for p in pending_dir(cfg).glob("*.json")] if source != "compact" else []
     pid = background.spawn(cfg, ["extract-pending"]) if pending else None
@@ -356,10 +369,6 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
     if not active:
         return None
-    if cfg.get("drift", "enabled", False):
-        from .drift import drift_check
-        drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=_session(payload))
-        active = store.active_entries()
     orphaned = store.needs_review()
     text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000))
     return hooklib.additional_context("session_start", text)
@@ -423,6 +432,7 @@ def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     """Anchor audit, entailment audit, and pin block (DESIGN §7 steps 1–3)."""
     sid = _session(payload)
     summary = str(payload.get("compact_summary") or "")
+    _drift(cfg, store, sid)   # a premise whose file changed is not re-pinned as current
     active = store.active_entries()
     dropped_anchor: set[str] = set()
     no_anchor = 0
@@ -567,7 +577,9 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     result = pipeline.evaluate(tool, payload.get("tool_input") or {}, sid, history, slice_text, last_advice)
     # record this call in the session's tool history (for structural signals and process-order falsifiers)
     ch = result.change
-    history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
+    # 2000, not 300: process falsifiers match `prior_pattern` against this text, and a long `cd ... && source ... &&
+    # python -m pytest` cut at 300 lost the step it ran, so the commit after it was denied
+    history.append({"tool": tool, "path": ch.path, "command": ch.command[:2000], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
     if result.advisor and result.advisor.get("next_step"):
@@ -676,7 +688,10 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
             dm = _dm_for(cfg, store)
             if dm is not None:
                 try:
-                    p, ms = behavior_watch(active, calls, dm)
+                    # pin order: active_entries() is ordered by id, so a plain cut kept C-/D- entries and dropped the
+                    # user's R- process steps, the skipped-step case this watch exists for
+                    p, ms = behavior_watch(rank_entries(active, _repinned_ids(cfg)), calls, dm,
+                                           int(cfg.get("pinning", "max_entries", 25)))
                     record.update(behavior_watch_p=round(p, 3), behavior_watch_ms=ms)
                     if p >= float(cfg.get("audit", "behavior_watch_threshold", 0.6)):
                         pinned = cfg.pinned_path.read_text(encoding="utf-8") if cfg.pinned_path.exists() else write_pinned(cfg, store)

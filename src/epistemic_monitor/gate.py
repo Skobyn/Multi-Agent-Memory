@@ -56,7 +56,9 @@ Use "supersede_proposed" when the change is a deliberate, reasonable replacement
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session (oldest first): if the required step already ran and nothing marked "writes" came
+after it, the change is consistent; a write after the step means the step no longer covers the change. Keep
+"reason" short."""
 
 
 # ---------------------------------------------------------------- data
@@ -95,6 +97,7 @@ class GateResult:
     classification: Classification | None = None
     scoped_entries: list[str] = field(default_factory=list)
     cleared: list[str] = field(default_factory=list)   # entries whose deterministic process check passed; never model-scored
+    stale: list[str] = field(default_factory=list)     # process entries whose prior step ran but the project changed after; never denied on that alone
     tier_reached: int = 0
     decision: str = "allow"  # allow | deny | advisory
     reason: str = ""
@@ -118,7 +121,7 @@ class GateResult:
             "tool": self.change.tool, "path": self.change.path, "is_new_file": self.change.is_new_file,
             "trips": [t.to_dict() for t in self.trips],
             "bash": self.classification.to_dict() if self.classification else None,
-            "scoped_entries": self.scoped_entries, "cleared": self.cleared, "tier_reached": self.tier_reached,
+            "scoped_entries": self.scoped_entries, "cleared": self.cleared, "stale": self.stale, "tier_reached": self.tier_reached,
             "decision": self.decision, "reason": self.reason[:2000], "structural": self.structural,
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
             "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
@@ -172,6 +175,81 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     return True
 
 
+def _in_project(path: str, cwd: str = "") -> bool:
+    if not path:
+        return True   # unknown target (`sed -i`, `black .`): assume the project
+    if path.startswith("~") or path == ".." or path.startswith("../"):
+        return False
+    if path.startswith("/"):
+        root = str(cwd).rstrip("/")
+        return bool(root) and (path == root or path.startswith(root + "/"))
+    return True
+
+
+def _project_write(h: dict[str, Any], cwd: str = "") -> bool:
+    """A history row that changed the project after it ran: a mutating call the gate did not deny whose target is
+    unknown or inside the working tree. Edit/Write rows carry their path (outside the tree it is stored absolute or
+    ``..``); a Bash row has none, so its targets come from the classifier. A write to /tmp or another checkout is not
+    a change to what the prior step checked."""
+    if not h.get("mutating") or h.get("decision") == "deny":
+        return False
+    if h.get("tool") == "Bash":
+        paths = classify(str(h.get("command", ""))).paths
+        return not paths or any(_in_project(p, cwd) for p in paths)
+    return _in_project(str(h.get("path") or ""), cwd)
+
+
+def prior_state(f: dict[str, Any], history: list[dict[str, Any]], command: str = "", cwd: str = "") -> str:
+    """State of a `command_requires_prior` falsifier's prior step in the session's tool history:
+    "absent" when no non-denied Bash call in the last `window` matches `prior_pattern`; "stale" when one does but the
+    project was written after it: later in that same command (`pytest; sed -i ...`), by a later call, or by the
+    command being gated (`sed -i ... && git commit`). Tests ran, then the code changed, so the run no longer covers
+    what is about to be committed (BTAE 2611.40640). "fresh" otherwise.
+    A stale step is never a deny on its own (``GateResult.stale``): a history row is written before its call runs, so
+    a write the user then rejected, or a formatter, would make it a false deny. It only loses the deterministic
+    clearance, and a conflict the models find on it is advisory."""
+    window = int(f.get("window", 20))
+    recent = history[-window:]
+    last, match = -1, None
+    for i, h in enumerate(recent):
+        if h.get("tool") == "Bash" and h.get("decision") != "deny":
+            m = None
+            for m in re.finditer(f["prior_pattern"], str(h.get("command", ""))):
+                pass
+            if m is not None:
+                last, match = i, m
+    if last < 0:
+        return "absent"
+    tail = str(recent[last].get("command", ""))[match.end():]
+    if tail.strip() and classify(tail).verdict == WRITES_SOURCE:
+        return "stale"
+    if any(_project_write(h, cwd) for h in recent[last + 1:]):
+        return "stale"
+    if command and classify(command).verdict == WRITES_SOURCE:
+        return "stale"
+    return "fresh"
+
+
+def process_state(entry: Entry, change: Change, history: list[dict[str, Any]] | None = None, cwd: str = "") -> str:
+    """The best ``prior_state`` over the entry's `command_requires_prior` falsifiers that apply to this command,
+    or "" when none applies."""
+    best = ""
+    for f in entry.falsifiers:
+        if f.get("kind") != "command_requires_prior" or change.tool != "Bash":
+            continue
+        try:
+            if not re.search(f["pattern"], change.command):
+                continue
+            st = prior_state(f, history or [], change.command, cwd)
+        except (re.error, KeyError):
+            continue
+        if st == "fresh":
+            return st
+        if st == "stale" or not best:
+            best = st
+    return best
+
+
 def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[dict[str, Any]] | None = None) -> list[Trip]:
     trips: list[Trip] = []
     history = history or []
@@ -197,8 +275,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                 trips.append(Trip(entry.id, kind, f"command matches forbidden pattern {f['pattern']!r}"))
             elif kind == "command_requires_prior" and change.tool == "Bash" and re.search(f["pattern"], change.command):
                 window = int(f.get("window", 20))
-                recent = [h for h in history[-window:] if h.get("tool") == "Bash" and h.get("decision") != "deny"]
-                if not any(re.search(f["prior_pattern"], str(h.get("command", ""))) for h in recent):
+                if prior_state(f, history, change.command, cwd) == "absent":
                     trips.append(Trip(entry.id, kind, f"command matches {f['pattern']!r} but nothing matching "
                                                       f"{f['prior_pattern']!r} ran in the last {window} tool calls"))
             # shell_check is Tier 3 only (slow); never evaluated here.
@@ -207,25 +284,14 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
     return trips
 
 
-def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict[str, Any]] | None = None) -> bool:
-    """True when a `command_requires_prior` falsifier applies to this command and its prior step is in the history.
+def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict[str, Any]] | None = None,
+                                cwd: str = "") -> bool:
+    """True when a `command_requires_prior` falsifier applies to this command and its prior step is in the history
+    with no project write after it (``prior_state`` "fresh").
     That is the entry's own machine-checkable definition of compliance, so the decision model is not asked
     (it sees only the command, not the history, and would score `git commit` against "run tests before every
     commit" as a conflict even though the tests just ran)."""
-    history = history or []
-    for f in entry.falsifiers:
-        if f.get("kind") != "command_requires_prior" or change.tool != "Bash":
-            continue
-        try:
-            if not re.search(f["pattern"], change.command):
-                continue
-            window = int(f.get("window", 20))
-            recent = [h for h in history[-window:] if h.get("tool") == "Bash" and h.get("decision") != "deny"]
-            if any(re.search(f["prior_pattern"], str(h.get("command", ""))) for h in recent):
-                return True
-        except (re.error, KeyError):
-            continue
-    return False
+    return process_state(entry, change, history, cwd) == "fresh"
 
 
 def structural_signals(change: Change, history: list[dict[str, Any]], cycle_window: int = 10,
@@ -266,8 +332,12 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
         result.scoped_entries.append(e.id)
         trips = evaluate_falsifiers(e, change, cwd, history)
         result.trips.extend(trips)
-        if not trips and satisfied_process_falsifier(e, change, history):
-            result.cleared.append(e.id)
+        if not trips:
+            state = process_state(e, change, history, cwd)
+            if state == "fresh":
+                result.cleared.append(e.id)
+            elif state == "stale":
+                result.stale.append(e.id)
     result.structural = structural_signals(change, history, cycle_window, stagnation_run)
     result.first_mutating_write = is_first_mutating_write(change, history)
     result.tier_reached = 0
@@ -434,7 +504,9 @@ class GatePipeline:
                history: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         if self.llm is None or not entries:
             return None
-        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)}
+        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)[:300]
+                         if h.get("command") else None, "writes": bool(h.get("mutating")) or None,
+                         "denied": h.get("decision") == "deny" or None}
                         for h in (history or [])[-12:]]
         payload = {
             "mode": mode,
@@ -604,8 +676,11 @@ class GatePipeline:
         citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
         res.reason = citation
         enforce = bool(self.g.get("enforce", True))
-        user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
+        # a stale prior step (tests ran, then a write) is advisory: the write may be a formatter or one the user
+        # rejected, and the decision model sees only the command (review 2026-12-02 D2)
+        firm = {e for e in conflicts if e not in res.stale}
+        user_backed = any(by_id[e].user_authority for e in firm if e in by_id)
         hard = user_backed or bool(tripped & conflicts)
         denies = int(self.store.get_state(session_id, "denies", 0) or 0)
         budget = int(self.g.get("deny_budget", 5))
@@ -626,7 +701,9 @@ class GatePipeline:
                 res.notes.append("deny budget exhausted for this session; advisory only")
             if not enforce:
                 res.notes.append("enforcement off")
-            if not hard:
+            if not hard and conflicts & set(res.stale):
+                res.notes.append(f"prior step ran but the project changed after it ({sorted(conflicts & set(res.stale))}); advisory")
+            elif not hard:
                 res.notes.append("agent/summary provenance only; advisory")
             for e in conflicts:
                 per_entry[e] = 0

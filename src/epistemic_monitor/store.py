@@ -167,6 +167,7 @@ class LedgerStore:
             if e is not None:
                 d = e.to_dict()
                 d["status"] = ev["status"]
+                d["review_reason"] = str(ev.get("reason") or "") if ev["status"] in ("orphaned", "unknown_current") else ""
                 if ev["status"] == "retired":
                     d["revoked_by"] = ev.get("by")
                 self._upsert(Entry.from_dict(d))
@@ -323,8 +324,13 @@ class LedgerStore:
             self.log_intervention({"kind": "resolve_refused", "entry": entry_id, "by": by, "session_id": session_id})
             return False
         if keep:
-            live = [d for d in e.depends_on if (self.get_entry(d) or Entry(id=d, type="x", statement="")).status == "active"]
+            # drop edges to superseded or retired entries only: a premise still under review (a drift move) keeps its
+            # edge, so its next drift still reaches this entry (review 2026-12-02 D4)
+            live = [d for d in e.depends_on
+                    if (self.get_entry(d) or Entry(id=d, type="x", statement="", status="retired")).status
+                    not in ("superseded", "retired")]
             self._apply_event({"event": "entry_update", "id": e.id, "fields": {"depends_on": live, "status": "active",
+                                                                               "review_reason": "",
                                                                                "last_verified": now_iso()}})
         else:
             self._apply_event({"event": "status", "id": e.id, "status": "retired", "reason": "resolved at review",
