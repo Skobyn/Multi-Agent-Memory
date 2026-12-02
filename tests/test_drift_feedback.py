@@ -161,3 +161,15 @@ def test_cli_premise_add_gets_a_fingerprint_unless_user(cfg, monkeypatch, capsys
         assert set(agent.scope_fingerprint) == {"a.py"} and user.scope_fingerprint == {}
     finally:
         s.close()
+
+
+def test_drift_cascade_is_transitive_and_keep_preserves_the_premise_edge(store, cfg):
+    # review 2026-12-02: D5 the cascade went one level deep; D4 keeping a dependent dropped its edge to the premise
+    p = _premise(store, cfg.cwd)
+    d1 = make_entry(store, statement="Read x from a.py.", source="agent", confirmed=False, depends_on=[p.id])
+    d2 = make_entry(store, statement="Cache x per request.", source="agent", confirmed=False, depends_on=[d1.id])
+    store._apply_event({"event": "entry_update", "id": p.id, "fields": {"depends_on": [d2.id]}})   # a cycle
+    (cfg.cwd / "a.py").write_text("x = 2\n")
+    assert set(drift_check(store, cfg.cwd)) == {p.id, d1.id, d2.id}
+    assert store.resolve(d1.id, keep=True)
+    assert store.get_entry(d1.id).depends_on == [p.id]

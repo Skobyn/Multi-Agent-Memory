@@ -505,7 +505,8 @@ Still open, with the experiment that closes each (none blocks Phase 0–1):
    the decision model, which sees the command but not the history and scored every `git commit`
    against "run pytest before every commit" as a conflict (p≈0.93); the gate then denied a compliant
    commit in every commit cell. Such entries are now recorded as `cleared` and never model-scored:
-   the falsifier is the entry's own definition of compliance. (b) The first-mutating-write briefing
+   the falsifier is the entry's own definition of compliance. (Since 2026-12-02 only while the step is fresh:
+   a project write after it makes it `stale`, which is model-scored but never denied, see that addendum.) (b) The first-mutating-write briefing
    put every pinned entry on advisor cooldown, so the next real flag was decided on the raw score
    (≥0.9 uncalibrated) instead of being reviewed by the advisor. Briefings no longer start the
    cooldown.
@@ -689,7 +690,8 @@ Chosen after a literature sweep (MemTrace 2610.04838, TOKI 2606.06240, MemIR 260
 and an adversarial review of each candidate. Both were narrowed on the reviewers' objections.
 
 - **Premise drift** (`drift.py`, config `drift.enabled`, default off). Agent/summary *premises* with literal
-  `scope.paths` store a `scope_fingerprint` (content hashes). At `SessionStart` (never in the gate, 200 ms cap)
+  `scope.paths` store a `scope_fingerprint` (content hashes). At `SessionStart` (every source, and PostCompact
+  since 2026-12-02, which also cascades to dependents; never in the gate, 200 ms cap)
   a changed file moves the premise to `unknown_current` for `/ledger resolve`; `--keep` re-baselines.
   User-authority entries and constraints are never touched.
 - **Gate feedback report** (`em ledger feedback`, `feedback.py`). Read-only: lists entries flagged >= N times then
@@ -876,3 +878,17 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-02): stale process evidence, drift on every injection path
+
+From `docs/RESEARCH-2026-12-02.md` (2611.40640, 2611.40585, 2611.38421). A `command_requires_prior` step is
+`fresh`, `stale` or `absent` (`gate.prior_state`). Stale means the project was written after the latest matching
+step: later in the same command, by a later non-denied mutating call whose target is unknown or inside the working
+tree (Bash targets come from the classifier), or by the gated command itself. Absent trips as before; fresh is
+`cleared`; stale goes to Tier 1-3 and a conflict on it is advisory only (`GateResult.stale`), because a history row
+is recorded before its call runs. The advisor's recent calls carry `writes` and `denied`. History keeps 2000
+characters of a command. The post-compaction behavior watch lists entries in pin order and never cuts the hard tier.
+Premise drift (still default off) runs before SessionStart's compact return and at PostCompact, rewrites
+`pinned.md` and the MEMORY.md mirror when it moves anything, moves active non-user dependents transitively
+(`premise_drift`), and records `Entry.review_reason`, which the briefing shows. `ledger add` fingerprints agent
+premises. `resolve --keep` drops only edges to superseded or retired entries.

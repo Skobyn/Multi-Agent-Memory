@@ -64,10 +64,13 @@ def drift_check(store, root: Path, budget_s: float = 0.2, session_id: str = "") 
     # premise certificate). Same authority rule as the supersede cascade: a user-authority dependent is never moved
     # by a file change, and is logged instead.
     skipped: list[str] = []
-    for pid in list(moved):
+    queue, seen = list(moved), set(moved)   # transitive, cycle-safe
+    while queue:
+        pid = queue.pop(0)
         for dep in store.dependents_of(pid):
-            if dep.status != "active" or dep.id in moved:
+            if dep.status != "active" or dep.id in seen:
                 continue
+            seen.add(dep.id)
             if dep.user_authority:
                 skipped.append(dep.id)
                 continue
@@ -75,6 +78,7 @@ def drift_check(store, root: Path, budget_s: float = 0.2, session_id: str = "") 
                                 "reason": "premise_drift", "session_id": session_id})
             store.log_intervention({"kind": "premise_drift", "entry": dep.id, "premise": pid, "session_id": session_id})
             moved.append(dep.id)
+            queue.append(dep.id)
     if skipped:
         store.log_intervention({"kind": "cascade_skipped", "drifted": moved, "entries": skipped, "session_id": session_id})
     return moved
