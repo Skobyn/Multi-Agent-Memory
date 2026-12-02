@@ -157,6 +157,9 @@ def ledger(argv: list[str]) -> int:
                       provenance=Provenance(source=source, confirmed_by_user=args.user, session_id="cli", extraction_confidence=1.0))
             from .anchors import extract_anchors
             e.anchors = extract_anchors(e.statement, e.rationale, *args.path)
+            if args.type == "premise" and not args.user and cfg.get("drift", "enabled", False):
+                from .drift import fingerprint   # as the extractor does: an agent premise is checked against its files
+                e.scope_fingerprint = fingerprint(cfg.cwd, list(args.path))
             store.add_entry(e)
             store.log_intervention({"kind": "ledger_add", "entry": e.id, "source": source})
             write_pinned(cfg, store)

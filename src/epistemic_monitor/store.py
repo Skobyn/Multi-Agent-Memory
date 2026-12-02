@@ -167,6 +167,7 @@ class LedgerStore:
             if e is not None:
                 d = e.to_dict()
                 d["status"] = ev["status"]
+                d["review_reason"] = str(ev.get("reason") or "") if ev["status"] in ("orphaned", "unknown_current") else ""
                 if ev["status"] == "retired":
                     d["revoked_by"] = ev.get("by")
                 self._upsert(Entry.from_dict(d))
@@ -325,6 +326,7 @@ class LedgerStore:
         if keep:
             live = [d for d in e.depends_on if (self.get_entry(d) or Entry(id=d, type="x", statement="")).status == "active"]
             self._apply_event({"event": "entry_update", "id": e.id, "fields": {"depends_on": live, "status": "active",
+                                                                               "review_reason": "",
                                                                                "last_verified": now_iso()}})
         else:
             self._apply_event({"event": "status", "id": e.id, "status": "retired", "reason": "resolved at review",

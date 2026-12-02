@@ -3,9 +3,10 @@ repository state it was observed against still holds.
 
 Narrow by design: only agent/summary *premises* carry a fingerprint, and premises the user made or later
 confirmed (``Entry.user_authority``) are skipped, so user-authority entries and
-constraints never go stale from file edits. The check runs at SessionStart only (never in the gate),
-is time-capped, and only moves an entry to ``unknown_current`` for re-verification via
-``/ledger resolve``; it never retires anything.
+constraints never go stale from file edits. The check runs at SessionStart (every source, compact included)
+and at PostCompact, never in the gate (the gate reads active entries, so a drifted premise is already out of it).
+It is time-capped, moves a changed premise and its non-user dependents to ``unknown_current`` for
+re-verification via ``/ledger resolve``, and never retires anything.
 """
 
 from __future__ import annotations
@@ -59,6 +60,23 @@ def drift_check(store, root: Path, budget_s: float = 0.2, session_id: str = "") 
                                 "reason": "file_drift", "session_id": session_id})
             store.log_intervention({"kind": "file_drift", "entry": e.id, "paths": changed, "session_id": session_id})
             moved.append(e.id)
+    # what was built on a drifted premise may be stale too (DCM 2611.40585: a derived note is only as good as its
+    # premise certificate). Same authority rule as the supersede cascade: a user-authority dependent is never moved
+    # by a file change, and is logged instead.
+    skipped: list[str] = []
+    for pid in list(moved):
+        for dep in store.dependents_of(pid):
+            if dep.status != "active" or dep.id in moved:
+                continue
+            if dep.user_authority:
+                skipped.append(dep.id)
+                continue
+            store._apply_event({"event": "status", "id": dep.id, "status": "unknown_current",
+                                "reason": "premise_drift", "session_id": session_id})
+            store.log_intervention({"kind": "premise_drift", "entry": dep.id, "premise": pid, "session_id": session_id})
+            moved.append(dep.id)
+    if skipped:
+        store.log_intervention({"kind": "cascade_skipped", "drifted": moved, "entries": skipped, "session_id": session_id})
     return moved
 
 

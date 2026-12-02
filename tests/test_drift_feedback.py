@@ -65,3 +65,99 @@ def test_why_report_joins_gate_to_entry_and_later_supersession(store):
     assert rows["D-0001"]["flagged"] and rows["D-0001"]["p_conflict"] == 0.9 and rows["D-0001"]["status"] == "superseded"
     assert rows["D-0001"]["later"][0]["by"] == "D-0002" and rows["D-0002"]["later"] == []
     assert why_report([gate], "nope", store.get_entry) is None
+
+
+# ---- 2026-12-02: read-time premise checks (DCM 2611.40585), the carried drift gaps
+
+import io
+import json
+
+from epistemic_monitor import hooklib, hooks
+from epistemic_monitor.hooks import HANDLERS
+from epistemic_monitor.pinning import render_briefing
+from epistemic_monitor.store import LedgerStore
+
+
+def _hook(event, payload, cfg):
+    out = io.StringIO()
+    payload = {"session_id": "s1", "cwd": str(cfg.cwd), "hook_event_name": hooklib.HOOK_EVENT_NAMES[event], **payload}
+    assert hooklib.run(event, HANDLERS[event], payload=payload, stdout=out) == 0
+    return json.loads(out.getvalue()) if out.getvalue() else None
+
+
+def _drift_on(monkeypatch, cfg=None):
+    monkeypatch.setenv("EPISTEMIC_DRIFT_ENABLED", "true")   # hooks load their own config
+    if cfg is not None:
+        cfg.values.setdefault("drift", {})["enabled"] = True
+    monkeypatch.setenv("EPISTEMIC_EMBEDDINGS_PROVIDER", "none")
+
+
+def test_compact_session_start_checks_drift_before_injecting_the_pin(store, cfg, monkeypatch):
+    _drift_on(monkeypatch)
+    e = _premise(store, cfg.cwd)
+    hooks.write_pinned(cfg, store)
+    store.close()
+    assert e.id in cfg.pinned_path.read_text()
+    (cfg.cwd / "a.py").write_text("x = 2\n")
+    out = _hook("session_start", {"source": "compact"}, cfg)
+    assert out is None or e.id not in out["hookSpecificOutput"]["additionalContext"]
+    assert e.id not in cfg.pinned_path.read_text()
+    s = LedgerStore(cfg)
+    try:
+        assert s.get_entry(e.id).status == "unknown_current" and s.get_entry(e.id).review_reason == "file_drift"
+    finally:
+        s.close()
+
+
+def test_startup_drift_refreshes_pin_and_labels_the_review_item(store, cfg, monkeypatch):
+    _drift_on(monkeypatch)
+    e = _premise(store, cfg.cwd)
+    make_entry(store, statement="Keep x small.")   # something stays active, so the briefing renders
+    hooks.write_pinned(cfg, store)
+    store.close()
+    (cfg.cwd / "a.py").write_text("x = 2\n")
+    text = _hook("session_start", {"source": "startup"}, cfg)["hookSpecificOutput"]["additionalContext"]
+    assert f"- {e.id}:" in text and "has changed since: may be stale" in text
+    assert e.id not in cfg.pinned_path.read_text()
+
+
+def test_post_compact_does_not_repin_a_drifted_premise(store, cfg, monkeypatch):
+    _drift_on(monkeypatch)
+    monkeypatch.setenv("EPISTEMIC_AUDIT_ENTAILMENT_CHECK", "false")
+    e = _premise(store, cfg.cwd)
+    store.close()
+    (cfg.cwd / "a.py").write_text("x = 2\n")
+    _hook("post_compact", {"trigger": "auto", "compact_summary": "nothing"}, cfg)
+    assert e.id not in cfg.pinned_path.read_text()
+
+
+def test_drift_moves_agent_dependents_and_spares_user_ones(store, cfg):
+    p = _premise(store, cfg.cwd)
+    dep = make_entry(store, statement="Read x from a.py.", source="agent", confirmed=False, depends_on=[p.id])
+    udep = make_entry(store, statement="Never rename x.", type="constraint", depends_on=[p.id])
+    (cfg.cwd / "a.py").write_text("x = 2\n")
+    assert set(drift_check(store, cfg.cwd)) == {p.id, dep.id}
+    assert store.get_entry(dep.id).status == "unknown_current" and store.get_entry(dep.id).review_reason == "premise_drift"
+    assert store.get_entry(udep.id).status == "active"
+    assert any(i.get("kind") == "cascade_skipped" and udep.id in i["entries"] for i in store.recent_interventions(20))
+    text = render_briefing(store.active_entries(), store.needs_review(), 25, 10000)
+    assert "depends on a premise whose file changed" in text
+    # keeping it clears the reason, and the reason survives a rebuild from the event log until then
+    store.rebuild_from_events()
+    assert store.get_entry(p.id).review_reason == "file_drift"
+    assert store.resolve(p.id, keep=True) and store.get_entry(p.id).review_reason == ""
+
+
+def test_cli_premise_add_gets_a_fingerprint_unless_user(cfg, monkeypatch, capsys):
+    from epistemic_monitor import cli
+    _drift_on(monkeypatch, cfg)
+    (cfg.cwd / "a.py").write_text("x = 1\n")
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    cli.main(["ledger", "add", "--type", "premise", "--statement", "a.py defines x", "--path", "a.py"])
+    cli.main(["ledger", "add", "--type", "premise", "--statement", "a.py is the entry point", "--path", "a.py", "--user"])
+    s = LedgerStore(cfg)
+    try:
+        agent, user = sorted(s.entries(None), key=lambda e: e.id)
+        assert set(agent.scope_fingerprint) == {"a.py"} and user.scope_fingerprint == {}
+    finally:
+        s.close()

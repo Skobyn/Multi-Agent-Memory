@@ -344,8 +344,21 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
 
 
 # ---------------------------------------------------------------- session lifecycle
+def _drift(cfg: Config, store: LedgerStore, sid: str) -> list[str]:
+    """Re-check premise fingerprints (when enabled). A move rewrites pinned.md and the MEMORY.md mirror, which would
+    otherwise keep showing the stale premise as active until some other ledger change."""
+    if not cfg.get("drift", "enabled", False):
+        return []
+    from .drift import drift_check
+    moved = drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=sid)
+    if moved:
+        write_pinned(cfg, store)
+    return moved
+
+
 def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     source = str(payload.get("source", "startup"))
+    _drift(cfg, store, _session(payload))   # before the compact return: that path injects pinned.md as it stands
     active = store.active_entries()
     pending = [p for p in pending_dir(cfg).glob("*.json")] if source != "compact" else []
     pid = background.spawn(cfg, ["extract-pending"]) if pending else None
@@ -356,10 +369,6 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
     if not active:
         return None
-    if cfg.get("drift", "enabled", False):
-        from .drift import drift_check
-        drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=_session(payload))
-        active = store.active_entries()
     orphaned = store.needs_review()
     text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000))
     return hooklib.additional_context("session_start", text)
@@ -423,6 +432,7 @@ def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     """Anchor audit, entailment audit, and pin block (DESIGN §7 steps 1–3)."""
     sid = _session(payload)
     summary = str(payload.get("compact_summary") or "")
+    _drift(cfg, store, sid)   # a premise whose file changed is not re-pinned as current
     active = store.active_entries()
     dropped_anchor: set[str] = set()
     no_anchor = 0
