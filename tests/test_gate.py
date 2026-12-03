@@ -138,7 +138,7 @@ def test_multiedit_applies_edits_in_order(store, tmp_path):
     (tmp_path / "src/api.py").write_text(API)
     keep = {"file_path": "src/api.py", "edits": [{"old_string": "def get", "new_string": "def fetch"},
                                                   {"old_string": "def fetch(u):\n    return requests.get(u)",
-                                                   "new_string": "def fetch(u):\n    return requests.get(u)  # ok"}]}
+                                                   "new_string": "def fetch(u):  # renamed\n    return requests.get(u)"}]}
     assert run_tier0(store.active_entries(), "MultiEdit", keep, str(tmp_path)).trips == []
     add = {"file_path": "src/api.py", "edits": [{"old_string": "import foo", "new_string": "import foo\nrequests.post(1)"}]}
     assert [t.kind for t in run_tier0(store.active_entries(), "MultiEdit", add, str(tmp_path)).trips] == ["diff_regex_forbidden"]
@@ -158,3 +158,40 @@ def test_unmatched_old_string_falls_back_to_the_edit_strings(store, tmp_path):
     _req_entry(store)
     assert _edit(store, tmp_path, "not in file", "x = requests.get(1)").trips != []
     assert _edit(store, tmp_path, "requests.get(u)", "requests.get(u, timeout=5)", content="").trips == []
+
+
+def test_swapping_a_matching_comment_for_a_matching_call_trips(store, tmp_path):
+    """Review 2026-12-03: a net match count let a comment be traded for real code."""
+    _req_entry(store)
+    src = "# do not call requests.get here\ndef get(u):\n    return httpx.get(u)\n"
+    r = _edit(store, tmp_path, "# do not call requests.get here\ndef get(u):\n    return httpx.get(u)",
+              "def get(u):\n    return requests.get(u)", content=src)
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_slow_pattern_scans_only_the_edited_window(store, tmp_path):
+    """Review 2026-12-03: a lazy (?s) pattern over a whole 300 KB file took 24 s, past the hook timeout."""
+    import time
+    make_entry(store, falsifiers=[{"kind": "diff_regex_forbidden", "pattern": r"(?s)TODO.*?FIXME"}])
+    big = "# TODO\n" * 40000 + "x = 1\n"
+    t = time.monotonic()
+    r = _edit(store, tmp_path, "x = 1", "x = 2", content=big)
+    assert r.trips == [] and time.monotonic() - t < 2
+
+
+def test_line_deletion_that_joins_a_multiline_match_trips(store, tmp_path):
+    make_entry(store, falsifiers=[{"kind": "diff_regex_forbidden", "pattern": r"except:\s*\n\s*pass"}])
+    src = "try:\n    x()\nexcept:\n    log()\n    pass\n"
+    r = _edit(store, tmp_path, "    log()\n", "", content=src)
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_bash_paths_are_normalized_against_cwd(store, tmp_path):
+    """Review 2026-12-03: `./src/auth.py` and `<cwd>/src/auth.py` slipped past a path rule."""
+    make_entry(store, type="constraint", scope={"paths": ["src/auth.py"]},
+               falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/auth.py"}])
+    # an absolute cwd outside /tmp/: the classifier treats any /tmp/ path as scratch, so tmp_path cannot stand in
+    for cwd, target in ((str(tmp_path), "./src/auth.py"), (str(tmp_path), "src/../src/auth.py"),
+                        ("/srv/proj", "/srv/proj/src/auth.py")):
+        r = run_tier0(store.active_entries(), "Bash", {"command": f"sed -i 's/a/b/' {target}"}, cwd)
+        assert [t.kind for t in r.trips] == ["path_glob_forbidden"], target

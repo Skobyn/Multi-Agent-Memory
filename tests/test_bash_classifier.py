@@ -67,7 +67,41 @@ def test_paths_are_reported():
     ("git restore --staged src/auth.py", []),
     ("git restore --staged --worktree src/auth.py", ["src/auth.py"]),
     ("sed -n 1,5p src/auth.py", []),
+    ("sed -Ei 's/a/b/' src/x.py", ["src/x.py"]),
+    ("sed -e 's/a/b/' -i src/y.py", ["src/y.py"]),
+    ("sed --in-place 's/a/b/' src/z.py", ["src/z.py"]),
+    ("git checkout HEAD src/auth.py", ["src/auth.py"]),
+    ("git restore -s HEAD~1 src/f.py", ["src/f.py"]),
+    ("find . -exec sed -i 's/a/b/' {} +", []),
+    # review 2026-12-03: none of these edits src/auth.py, and none may name it
+    ("sed 's/ -i//' src/auth.py > out.txt", ["out.txt"]),
+    ("perl -Mstrict -ne 'print if /x/' src/auth.py > out.txt", ["out.txt"]),
+    ('gh pr create --body "Repro: git restore src/auth.py; then run tests"', []),
+    ("git commit -F - <<'EOF'\nRevert with git checkout -- src/auth.py\nEOF", []),
+    ("sed -i 's/a/b/' src/util.py\ncat src/auth.py", ["src/util.py"]),
+    ("git checkout main", []),
 ])
 def test_inplace_operands_are_named(command, paths):
     """RESEARCH-2026-12-03: an in-place editor's targets must reach path-scoped rules (arXiv 2611.37500)."""
     assert sorted(classify(command).paths) == sorted(paths)
+
+
+def test_long_commands_classify_fast():
+    import time
+    t = time.monotonic()
+    classify("git restore a " * 2000)
+    classify("\n".join(f"git checkout -- src/pkg/m{i}.py" for i in range(600)))
+    assert time.monotonic() - t < 1
+
+
+@pytest.mark.parametrize("command,plain", [
+    ("pytest tests/test_auth.py 2>&1 | tail", True),
+    ("cat src/auth.py | head", True),
+    ("git log -- src/auth.py", True),
+    ("cat x > src/auth.py", False),
+    ("python3 - <<'EOF'\nopen('src/auth.py','w')\nEOF", False),
+    ("find . -name '*.py' -exec rm {} +", False),
+])
+def test_is_plain_read(command, plain):
+    from epistemic_monitor.bash_classifier import is_plain_read
+    assert is_plain_read(command) is plain

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bash_classifier import _READONLY, WRITES_SOURCE, Classification, classify
+from .bash_classifier import WRITES_SOURCE, Classification, classify, is_plain_read
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -70,12 +70,31 @@ class Change:
     # (old_string, new_string, replace_all) per edit, for Edit and MultiEdit: lets a forbidden-pattern falsifier
     # judge what the change adds rather than the context it repeats (RESEARCH-2026-12-03)
     edits: list[tuple[str, str, bool]] = field(default_factory=list)
+    cwd: str = ""
+    _cls: Classification | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def classification(self) -> Classification:
+        if self._cls is None:
+            self._cls = classify(self.command)
+        return self._cls
+
+    def targets(self) -> list[str]:
+        """Paths this change writes, relative to cwd and normalized: an Edit's file, or the paths the Bash classifier
+        names (`./src/a.py` and `<cwd>/src/a.py` are both `src/a.py`; review 2026-12-03)."""
+        if self.tool != "Bash":
+            return [self.path] if self.path else []
+        out = []
+        for p in self.classification.paths:
+            q = _rel(p, self.cwd) if self.cwd else p
+            out.append(os.path.normpath(q) if q and not q.startswith(("~", "$")) else q)
+        return out
 
     @property
     def is_mutating(self) -> bool:
         if self.tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
             return True
-        return self.tool == "Bash" and classify(self.command).verdict == WRITES_SOURCE
+        return self.tool == "Bash" and self.classification.verdict == WRITES_SOURCE
 
     def fingerprint(self) -> str:
         return hashlib.sha1(f"{self.tool}|{self.path}|{self.text[:4000]}".encode()).hexdigest()[:12]
@@ -143,7 +162,7 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
     ti = tool_input or {}
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
-        return Change(tool=tool, text=cmd, command=cmd)
+        return Change(tool=tool, text=cmd, command=cmd, cwd=cwd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
     if tool == "Write":
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
@@ -169,9 +188,7 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     if entry.scope.tools and change.tool not in entry.scope.tools:
         return False
     if entry.scope.paths:
-        targets = [change.path] if change.path else []
-        if change.tool == "Bash":
-            targets = classify(change.command).paths
+        targets = change.targets()
         if not targets:
             return False
         return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
@@ -179,40 +196,63 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
 
 
 MAX_BEFORE_BYTES = 1_000_000
+CONTEXT_LINES, CONTEXT_CHARS = 20, 4000
 
 
-def _before_after(change: Change, cwd: str) -> tuple[str, str] | None:
-    """The file's text before and after the change, when it can be known: Edit and MultiEdit applied in memory to the
-    file on disk, Write over an existing file. None when the file is missing or too big, or an old_string is not in it
-    (the edit would fail anyway); the caller then falls back to the change's own strings."""
+def _steps(change: Change, cwd: str) -> list[tuple[str, str]] | None:
+    """(before, after) file text for each step of the change: a Write over an existing file, each Edit/MultiEdit edit
+    applied in memory in order (`replace_all` as one step). None when the file is missing or too big, or an old_string
+    is not in it (the edit would fail anyway); the caller then falls back to the change's own strings."""
     if change.tool not in ("Edit", "MultiEdit", "Write") or not change.path:
         return None
     p = Path(change.path) if os.path.isabs(change.path) else Path(cwd) / change.path
     try:
         if not p.is_file() or p.stat().st_size > MAX_BEFORE_BYTES:
             return None
-        before = p.read_text(encoding="utf-8", errors="replace")
+        text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     if change.tool == "Write":
-        return before, change.text
-    after = before
+        return [(text, change.text)]
+    steps = []
     for old, new, replace_all in change.edits:
-        if not old or old not in after:
+        if not old or old not in text:
             return None
-        after = after.replace(old, new) if replace_all else after.replace(old, new, 1)
-    return before, after
+        after = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+        steps.append((text, after))
+        text = after
+    return steps
 
 
-def _adds_match(pattern: str, change: Change, before_after: tuple[str, str] | None) -> bool:
-    """A forbidden pattern trips only when the change adds a match (arXiv 2611.29916: rules are often already broken
-    by existing code). An Edit's new_string repeats unchanged context, so a match there that was already in the file
-    is not the change's doing; denying it hard-denies harmless edits and spends the session's deny budget. Counting
-    over the whole file keeps multi-line patterns and anchors working and catches a match assembled from pieces
-    (`import foo` edited to `import requests`)."""
-    if before_after is not None:
-        before, after = before_after
-        return len(re.findall(pattern, after, re.MULTILINE)) > len(re.findall(pattern, before, re.MULTILINE))
+def _adds_in_step(pattern: str, before: str, after: str) -> bool:
+    """True when a match in `after` touches text the step inserted or changed. Lines the step left alone (the context
+    an Edit repeats) cannot trip it, while a multi-line match that runs from unchanged context into new text, or a
+    match assembled from pieces (`import foo` edited to `import requests`), does. Only the changed lines plus a bounded
+    context window are scanned, so a slow pattern costs what it cost on the edit itself, not on the whole file."""
+    bl, al = before.splitlines(keepends=True), after.splitlines(keepends=True)
+    pre = 0
+    while pre < min(len(bl), len(al)) and bl[pre] == al[pre]:
+        pre += 1
+    suf = 0
+    while suf < min(len(bl), len(al)) - pre and bl[-1 - suf] == al[-1 - suf]:
+        suf += 1
+    middle = "".join(al[pre:len(al) - suf])
+    head = "".join(al[max(0, pre - CONTEXT_LINES):pre])[-CONTEXT_CHARS:]
+    tail = "".join(al[len(al) - suf:len(al) - suf + CONTEXT_LINES])[:CONTEXT_CHARS]
+    window, lo, hi = head + middle + tail, len(head), len(head) + len(middle)
+    for m in re.finditer(pattern, window, re.MULTILINE):
+        if (m.start() < hi and m.end() > lo) or (lo == hi and m.start() < lo < m.end()):
+            return True
+    return False
+
+
+def _adds_match(pattern: str, change: Change, steps: list[tuple[str, str]] | None) -> bool:
+    """A forbidden pattern trips only on what the change adds (arXiv 2611.29916: rules are often already broken by
+    existing code). An Edit's new_string repeats unchanged context; denying a match there that was already in the file
+    hard-denies harmless edits and spends the session's deny budget. A match the change touches still trips, so
+    deleting a matching comment while adding a matching call is not a net-zero swap (review 2026-12-03)."""
+    if steps is not None:
+        return any(_adds_in_step(pattern, b, a) for b, a in steps)
     if change.edits:
         return any(len(re.findall(pattern, new, re.MULTILINE)) > len(re.findall(pattern, old, re.MULTILINE))
                    for old, new, _ in change.edits)
@@ -227,11 +267,11 @@ def names_scoped_path(entry: Entry, change: Change) -> bool:
     inplace`, `ed`, `Path(...).write_text`, a python -c string. The classifier cannot name those targets, and keyword
     retrieval misses a paraphrased rule or is crowded out of the candidate budget, so a denied Edit could be redone
     through the shell unjudged (arXiv 2611.37500). This only makes the entry a Tier 1 candidate; Tiers 2 and 3 decide.
-    Plain reads (`cat f`, `git diff f`) are left out to keep Tier 2 cost down."""
+    Plain reads (`cat f | head`, `git log -- f`, `pytest f`) are left out to keep Tier 2 cost down."""
     if change.tool != "Bash" or not entry.scope.paths or (entry.scope.tools and "Bash" not in entry.scope.tools):
         return False
     cmd = change.command
-    if _READONLY.match(cmd) and not re.search(r"[>;&|`$\n]", cmd):
+    if is_plain_read(cmd):
         return False
     names = {t[2:] if t.startswith("./") else t for t in _PATHISH.findall(cmd)}
     return any(_match_glob(n, g) for n in names for g in entry.scope.paths)
@@ -240,19 +280,19 @@ def names_scoped_path(entry: Entry, change: Change) -> bool:
 def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[dict[str, Any]] | None = None) -> list[Trip]:
     trips: list[Trip] = []
     history = history or []
-    before_after: tuple[str, str] | None = None
+    steps: list[tuple[str, str]] | None = None
     if any(f.get("kind") == "diff_regex_forbidden" for f in entry.falsifiers) and (change.text or change.edits):
-        before_after = _before_after(change, cwd)
+        steps = _steps(change, cwd)
     for f in entry.falsifiers:
         kind = f.get("kind")
         try:
-            if kind == "diff_regex_forbidden" and (change.text or change.edits) and _adds_match(f["pattern"], change, before_after):
+            if kind == "diff_regex_forbidden" and (change.text or change.edits) and _adds_match(f["pattern"], change, steps):
                 trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
             elif kind == "diff_regex_required" and change.tool == "Write" and change.is_new_file \
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
             elif kind == "path_glob_forbidden":
-                paths = [change.path] if change.path else (classify(change.command).paths if change.tool == "Bash" else [])
+                paths = change.targets()
                 for p in paths:
                     if _match_glob(p, f["glob"]):
                         trips.append(Trip(entry.id, kind, f"path {p} matches forbidden glob {f['glob']}"))
@@ -327,7 +367,7 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     change = change_from_tool_input(tool, tool_input, cwd)
     result = GateResult(change=change)
     if tool == "Bash":
-        result.classification = classify(change.command)
+        result.classification = change.classification
     for e in entries:
         if e.status != "active" or not entry_in_scope(e, change):
             continue
