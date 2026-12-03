@@ -83,3 +83,78 @@ def test_citation_omits_agent_evidence(store):
     e = make_entry(store, source="agent", confirmed=False, evidence="from a fetched README")
     text = format_citation({e.id: e}, [Trip(entry_id=e.id, kind="falsifier", detail="d")])
     assert "README" not in text and "said" not in text
+
+
+# ---- a forbidden pattern trips only on what the change adds (RESEARCH-2026-12-03, arXiv 2611.29916)
+REQ = r"\bimport\s+requests\b|\brequests\."
+API = "import foo\nimport requests\n\ndef get(u):\n    return requests.get(u)\n"
+
+
+def _req_entry(store):
+    return make_entry(store, statement="Never use requests.", falsifiers=[{"kind": "diff_regex_forbidden", "pattern": REQ}])
+
+
+def _edit(store, tmp_path, old, new, content=API, **extra):
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src/api.py").write_text(content)
+    return run_tier0(store.active_entries(), "Edit",
+                     {"file_path": str(tmp_path / "src/api.py"), "old_string": old, "new_string": new, **extra}, str(tmp_path))
+
+
+def test_context_that_already_breaks_the_rule_does_not_trip(store, tmp_path):
+    _req_entry(store)
+    r = _edit(store, tmp_path, "def get(u):\n    return requests.get(u)", "def fetch(u):\n    return requests.get(u)")
+    assert r.trips == []
+
+
+def test_second_use_on_the_same_line_trips(store, tmp_path):
+    _req_entry(store)
+    r = _edit(store, tmp_path, "    return requests.get(u)", "    return requests.get(u) or requests.get(u + '/x')")
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_match_assembled_from_pieces_trips(store, tmp_path):
+    make_entry(store, falsifiers=[{"kind": "diff_regex_forbidden", "pattern": r"\bimport\s+requests\b"}])
+    r = _edit(store, tmp_path, "foo", "requests", content="import foo\n")
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_multiline_pattern_with_unchanged_context_trips(store, tmp_path):
+    make_entry(store, falsifiers=[{"kind": "diff_regex_forbidden", "pattern": r"except:\s*\n\s*pass"}])
+    src = "try:\n    x()\nexcept:\n    log()\n"
+    r = _edit(store, tmp_path, "except:\n    log()", "except:\n    pass", content=src)
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_replace_all_counts_every_replacement(store, tmp_path):
+    _req_entry(store)
+    r = _edit(store, tmp_path, "foo.", "requests.", content="import requests\nfoo.get(1)\nfoo.get(2)\n", replace_all=True)
+    assert [t.kind for t in r.trips] == ["diff_regex_forbidden"]
+
+
+def test_multiedit_applies_edits_in_order(store, tmp_path):
+    _req_entry(store)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/api.py").write_text(API)
+    keep = {"file_path": "src/api.py", "edits": [{"old_string": "def get", "new_string": "def fetch"},
+                                                  {"old_string": "def fetch(u):\n    return requests.get(u)",
+                                                   "new_string": "def fetch(u):\n    return requests.get(u)  # ok"}]}
+    assert run_tier0(store.active_entries(), "MultiEdit", keep, str(tmp_path)).trips == []
+    add = {"file_path": "src/api.py", "edits": [{"old_string": "import foo", "new_string": "import foo\nrequests.post(1)"}]}
+    assert [t.kind for t in run_tier0(store.active_entries(), "MultiEdit", add, str(tmp_path)).trips] == ["diff_regex_forbidden"]
+
+
+def test_write_over_existing_file_counts_against_disk(store, tmp_path):
+    _req_entry(store)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/api.py").write_text(API)
+    same = run_tier0(store.active_entries(), "Write", {"file_path": "src/api.py", "content": API + "\nX = 1\n"}, str(tmp_path))
+    assert same.trips == []
+    more = run_tier0(store.active_entries(), "Write", {"file_path": "src/api.py", "content": API + "requests.post(1)\n"}, str(tmp_path))
+    assert [t.kind for t in more.trips] == ["diff_regex_forbidden"]
+
+
+def test_unmatched_old_string_falls_back_to_the_edit_strings(store, tmp_path):
+    _req_entry(store)
+    assert _edit(store, tmp_path, "not in file", "x = requests.get(1)").trips != []
+    assert _edit(store, tmp_path, "requests.get(u)", "requests.get(u, timeout=5)", content="").trips == []

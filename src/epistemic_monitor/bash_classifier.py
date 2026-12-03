@@ -7,6 +7,7 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -59,9 +60,43 @@ def _is_non_source(path: str) -> bool:
     return bool(_NON_SOURCE_PREFIX.match(path) or _SOURCE_EXCLUDE.search(path) or path == "/dev/null")
 
 
+_SEGMENT_END = re.compile(r'[;&|<>]|$')
+_INPLACE = re.compile(r'\b(?P<cmd>sed|perl)\s+(?=(?:[^;&|]*\s)?-[a-zA-Z]*i)'
+                      r'|\bgit\s+(?:checkout\s+(?:[^-\s;&|]\S*\s+)?--|restore\b)')
+_SCRIPT_FLAG = re.compile(r'-[a-zA-Z]*[ef]|--expression|--file')
+
+
+def _inplace_operands(command: str) -> list[str]:
+    """File operands of in-place editors and worktree restores, which the write rules above detect but cannot name
+    (`sed -i 's/a/b/' src/auth.py`). Without them a path-scoped rule is out of scope and a path_glob_forbidden falsifier
+    never trips, so a denied Edit can be redone through the shell (arXiv 2611.37500). The sed/perl script is skipped:
+    the token after -e/-f, or the first operand when neither is given. `git restore --staged` without --worktree
+    touches only the index. A segment that does not parse names nothing, as before."""
+    out: list[str] = []
+    for m in _INPLACE.finditer(command):
+        rest = command[m.end():]
+        try:
+            toks = shlex.split(rest[: _SEGMENT_END.search(rest).start()])
+        except ValueError:
+            continue
+        flags = [t for t in toks if t.startswith("-")]
+        if not m.group("cmd") and "restore" in m.group(0) and "--staged" in flags \
+                and not any(f in ("--worktree", "-W") for f in flags):
+            continue
+        if m.group("cmd"):
+            scripts = {i + 1 for i, t in enumerate(toks) if _SCRIPT_FLAG.fullmatch(t)}
+            operands = [t for i, t in enumerate(toks) if t and t != "--" and not t.startswith("-") and i not in scripts]
+            if not scripts:
+                operands = operands[1:]
+        else:
+            operands = [t for t in toks if t and t != "--" and not t.startswith("-")]
+        out.extend(t for t in operands if not _is_non_source(t))
+    return out
+
+
 def classify(command: str) -> Classification:
     hits: list[str] = []
-    paths: list[str] = []
+    paths: list[str] = list(_inplace_operands(command))
     for name, rx in _COMPILED:
         for m in rx.finditer(command):
             p = m.groupdict().get("p") if m.groupdict() else None

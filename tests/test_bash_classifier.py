@@ -51,3 +51,23 @@ def test_classification(command, expected):
 def test_paths_are_reported():
     c = classify("cp templates/mongo_client.py src/db/client.py")
     assert "src/db/client.py" in c.paths and "copy_move" in c.rules
+
+
+@pytest.mark.parametrize("command,paths", [
+    ("sed -i 's/a/b/' src/auth.py", ["src/auth.py"]),
+    ("sed -i -e 's/a/b/' src/a.py src/b.py", ["src/a.py", "src/b.py"]),
+    ("sed -i '' 's/a/b/' src/bsd.py", ["src/bsd.py"]),
+    ("sed -i -f fix.sed src/a.py", ["src/a.py"]),
+    ("sed -i s/a/b/ /tmp/x src/c.py", ["src/c.py"]),
+    ("perl -pi -e 's/a/b/' src/auth.py", ["src/auth.py"]),
+    ("perl -i -pe 's/a/b/' src/auth.py", ["src/auth.py"]),
+    ("git checkout -- src/auth.py", ["src/auth.py"]),
+    ("git checkout HEAD -- src/auth.py", ["src/auth.py"]),
+    ("git restore src/auth.py", ["src/auth.py"]),
+    ("git restore --staged src/auth.py", []),
+    ("git restore --staged --worktree src/auth.py", ["src/auth.py"]),
+    ("sed -n 1,5p src/auth.py", []),
+])
+def test_inplace_operands_are_named(command, paths):
+    """RESEARCH-2026-12-03: an in-place editor's targets must reach path-scoped rules (arXiv 2611.37500)."""
+    assert sorted(classify(command).paths) == sorted(paths)
