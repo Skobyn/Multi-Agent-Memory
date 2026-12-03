@@ -876,3 +876,16 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-03): judge what the change adds; name shell edit targets
+
+From `docs/RESEARCH-2026-12-03.md` (2611.29916, 2611.37500). A `diff_regex_forbidden` falsifier trips only when the
+change adds or alters a match. Edit (with `replace_all`), MultiEdit (edits in order) and Write over an existing
+file are applied in memory to the file on disk. The falsifier trips when a match touches a line the step inserted
+or changed. Only those lines plus up to 20 lines (4,000 chars) of context on each side are scanned. When the file is missing, over 1 MB, or an `old_string` is not found, the count is taken over each edit's
+`new_string` and `old_string` instead. New files and NotebookEdit judge the full text. `Change.text` is unchanged.
+The Bash classifier tokenizes the command once (`shlex`; heredoc bodies and redirect targets dropped) and names the
+file operands of `sed -i`, `perl -i`, `git checkout [<rev>] [--] f` and `git restore f` (not `--staged` alone).
+Bash paths are made relative to cwd and normalized, so path-scoped entries and `path_glob_forbidden` apply to them. A Bash command that mentions a
+path matching a path-scoped entry's glob puts that entry in the front group of Tier 1 candidates. Commands made only
+of known readers with no output redirect (`is_plain_read`) are left out.

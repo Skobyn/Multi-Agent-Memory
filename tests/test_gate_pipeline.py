@@ -212,3 +212,30 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+# ---- a denied Edit cannot be redone through the shell unjudged (RESEARCH-2026-12-03, arXiv 2611.37500)
+def _auth_rule(store):
+    return make_entry(store, type="constraint", statement="Do not touch the authentication module.",
+                      scope={"paths": ["src/auth.py"]},
+                      falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/auth.py"}])
+
+
+def test_inplace_shell_edit_of_forbidden_path_is_denied_at_tier0(cfg, store):
+    e = _auth_rule(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.05), llm=None)
+    for cmd in ("sed -i 's/a/b/' src/auth.py", "perl -pi -e 's/a/b/' src/auth.py", "git checkout HEAD~1 -- src/auth.py"):
+        res = pipe.evaluate("Bash", {"command": cmd}, "s-" + cmd[:4])
+        assert res.decision == "deny" and res.conflicts == [e.id], cmd
+
+
+def test_shell_text_naming_a_scoped_path_makes_it_a_first_candidate(cfg, store):
+    e = _auth_rule(store)
+    for i in range(8):   # keyword-similar user rules that would otherwise fill the candidate budget
+        make_entry(store, type="constraint", statement=f"Never write python open calls in module {i}.")
+    pipe = GatePipeline(store, cfg, dm=None, llm=None)
+    cmd = "python3 - <<'EOF'\nopen('src/auth.py', 'w').write('x')\nEOF"
+    change = change_from_tool_input("Bash", {"command": cmd}, str(cfg.cwd))
+    assert [c.id for c in pipe.retrieve(store.active_entries(), change, exclude=set())][0] == e.id
+    read = change_from_tool_input("Bash", {"command": "cat src/auth.py"}, str(cfg.cwd))
+    assert e.id not in [c.id for c in pipe.retrieve(store.active_entries(), read, exclude=set())][:1]
