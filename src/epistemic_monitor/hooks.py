@@ -31,12 +31,14 @@ from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
-                         rows_to_turns)
+                         rows_to_turns, split_third_party)
+from .transcript import _THIRD_PARTY_CLOSE_RE
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
 
 
 PENDING_PROMPTS = "pending_prompts"   # session state: user prompts no extraction has read yet
+DENIED_THIS_TURN = "denied_this_turn"  # session state: {entry id: target} the gate denied since the user's last prompt
 
 
 # ---------------------------------------------------------------- helpers
@@ -147,10 +149,34 @@ def _last_human_text(transcript_path: str | None, max_bytes: int = 400_000) -> s
     return _last_human_turn(transcript_path, max_bytes)[0]
 
 
+def _harness_cut(text: str, segment: str) -> bool:
+    """Whether a third-party span looks like the harness's envelope rather than a tag the user typed in prose: it has
+    a closing tag, or it opens a line. Only the advisor's slice uses this; supersessions, grants and entry evidence
+    keep the stricter cut (losing user authority there keeps a rule enforced, losing it here would hide a rule)."""
+    if _THIRD_PARTY_CLOSE_RE.search(segment):
+        return True
+    i = text.find(segment[:40])
+    return i <= 0 or text[:i].rstrip(" \t").endswith("\n") or not text[:i].strip()
+
+
 def _trajectory_slice(transcript_path: str | None, max_turns: int) -> str:
+    """Recent turns for the advisor. User-role text the user did not write (a harness envelope, an external event,
+    another agent's message, or a third-party span inside the user's own prompt) is labelled ``[external]``, never
+    ``[user]``: an advisor that reads injected text as the user's blocks clean actions and clears real flags ("Where
+    Should the Supervisor of an LLM Agent Sit?", arXiv 2612.00080; review 2026-12-04)."""
     lines = []
     for t in _tail_turns(transcript_path)[-(max_turns * 3):]:
-        if t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT) and t.text.strip():
+        if t.kind == KIND_USER_TEXT and t.text.strip():
+            if not t.is_human:
+                lines.append(f"[external]: {t.text.strip()[:600]}")
+                continue
+            own, third = split_third_party(t.text)
+            if third and not _harness_cut(t.text, third[0]):
+                own, third = t.text, []   # an unclosed `<wake>` in mid-sentence prose is the user's own words
+            if own.strip():
+                lines.append(f"[user]: {own.strip()[:600]}")
+            lines.extend(f"[external]: {x.strip()[:600]}" for x in third if x.strip())
+        elif t.kind == KIND_ASSISTANT_TEXT and t.text.strip():
             lines.append(f"[{t.role}]: {t.text.strip()[:600]}")
         elif t.kind == "tool_use":
             brief = (t.tool_input or {}).get("file_path") or (t.tool_input or {}).get("command") or ""
@@ -239,8 +265,8 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
         record["turn_check_p"] = round(r.p_true, 3)
         if r.p_true >= float(cfg.get("gate", "stop_threshold", 0.8)):
             reason = (f"Epistemic monitor: before finishing, reconcile this {who} with the recorded decisions. "
-                      "It appears to state or rely on something that contradicts one of them. Either correct it, "
-                      "or supersede the entry explicitly with `SUPERSEDE <id>: <reason>`.\n" +
+                      "It appears to state or rely on something that contradicts one of them. Correct it. These are "
+                      "user decisions, which only the user can change: if one should change, say so and ask them.\n" +
                       "\n".join(f"- {e['id']}: {e['statement']}" for e in listed))
             record["blocked"] = True
             return hooklib.block(reason)
@@ -473,6 +499,8 @@ def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore)
     prompt = str(payload.get("prompt") or "")
     # a harness envelope delivered as a prompt (a background task's result, another agent's message) is not the user
     applied = _apply_supersede_lines(prompt, "agent" if looks_injected(prompt) else "user", store, sid)
+    if not looks_injected(prompt):
+        store.set_state(sid, DENIED_THIS_TURN, {})  # a new user turn: earlier denies are the user's to revisit
     record: dict[str, Any] = {"kind": "prompt", "session_id": sid, "chars": len(prompt), "supersedes": applied}
     if cfg.get("extraction", "incremental", True) and len(prompt.strip()) >= 12:
         last = float(store.get_state(sid, "last_extraction_ts", 0) or 0)
@@ -570,13 +598,20 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    if result.decision == "allow" and result.advisor and result.advisor.get("next_step"):
+        # only advice on an allowed call is carried forward: a next_step from a conflict verdict can be a route
+        # around the rule, and fed back it would steer the next verdict (review 2026-12-04)
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
+        denied = dict(store.get_state(sid, DENIED_THIS_TURN, {}) or {})
+        for eid in result.conflicts:
+            denied.setdefault(eid, ch.path or ch.command[:120])
+        store.set_state(sid, DENIED_THIS_TURN, denied)
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
+        output = _with_notes("pre_tool_use", output, None, _denied_then_run(store, sid, result, ch, payload))
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):
         notes = [f"Epistemic monitor note: {x['detail']}" for x in result.structural]
         if result.advisor and result.first_mutating_write and result.advisor.get("verdict") == "consistent":
@@ -590,6 +625,33 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
                             "enforce": bool(cfg.get("gate", "enforce", True)),
                             "shadow_decision": "deny" if result.conflicts else "allow", **result.to_dict()})
     return output
+
+
+def _denied_then_run(store: LedgerStore, sid: str, result: Any, ch: Any, payload: dict[str, Any]) -> str | None:
+    """A user notice when a call goes through on an entry the gate denied earlier in the same turn (the deny budget or
+    the per-entry cap made it advisory, or the entry is agent-only). The advisory reaches only the agent, and the harm
+    measured in "From Denial to Detour" (arXiv 2611.37500) is an agent that completes the denied effect and tells the
+    user it succeeded. Fires on advisories only: an allowed call is a compliant revision or a recorded override."""
+    denied = store.get_state(sid, DENIED_THIS_TURN, {}) or {}
+    again = [e for e in result.conflicts if e in denied]
+    spent = any(n.startswith(("deny budget exhausted", "cap_reached")) for n in result.notes)
+    if spent:
+        # the budget may have run out in an earlier turn: a user rule let through only because it did is news too
+        for eid in result.conflicts:
+            e = store.get_entry(eid)
+            if eid not in again and e is not None and e.user_authority:
+                again.append(eid)
+    if not again:
+        return None
+    why = "; ".join(n for n in result.notes if n.startswith(("deny budget exhausted", "cap_reached", "enforcement off",
+                                                             "agent/summary provenance"))) or "advisory"
+    target = ch.path or ch.command[:120]
+    store.log_intervention({"kind": "denied_then_run", "session_id": sid, "tool_use_id": payload.get("tool_use_id"),
+                            "agent_id": payload.get("agent_id"), "entries": again, "target": target, "why": why})
+    lead = (f"{', '.join(again)} was denied earlier this turn" if all(e in denied for e in again)
+            else f"{', '.join(again)} would be denied")
+    return (f"Epistemic monitor: {lead}; this {ch.tool} call ({' '.join(target.split())[:120]}) runs anyway "
+            f"({' '.join(why.split())[:160]}). Check the result before relying on the agent's report.")
 
 
 def post_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:

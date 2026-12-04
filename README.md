@@ -205,8 +205,12 @@ The gate is on by default and budgeted. A tool call is denied only when it is **
 deterministic falsifier, or a user-backed entry is judged in conflict by the decision model and
 confirmed by the advisor (or, without calibration, scored at 0.9 or above). Agent-made entries only
 produce a citation. Each session gets at most 5 denies, at most 5 consecutive denies on one entry,
-and the advisor is called at most once per 5 tool calls per entry. The deny message always cites the
-entry and offers the two ways forward: revise the change, or `SUPERSEDE <id>: <reason>`.
+and the advisor is called at most once per 5 tool calls per entry. The deny message cites the
+entry, the user's words and where the change breaks it, and asks for a change that complies. It never
+suggests another route to the same result (one hint sentence next to a denial makes agents take the detour,
+arXiv 2611.37500). For a user decision it tells the agent to ask the user; `SUPERSEDE <id>: <reason>` is
+offered only for agent entries. If a call goes through anyway on a rule that was denied earlier in the turn,
+or on a user rule because the deny budget or cap ran out, the user gets a notice.
 
 Calibrate thresholds from your own sessions:
 

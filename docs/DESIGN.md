@@ -876,3 +876,16 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-04): no route around a deny, detour targets, external text in the advisor's slice
+
+From `docs/RESEARCH-2026-12-04.md` (2611.37500, 2612.00080, 2611.29162). Deny and advisory text names the rule, the
+user's evidence and where the change breaks it, then gives a fixed repair goal ("comply; do not reach the same
+result another way"). The advisor's `next_step` is not shown with a conflict, and `last_advice` is kept only from
+allowed calls. A deny on a user-authority entry tells the agent to ask the user. The `SUPERSEDE` syntax is offered
+only when every cited entry is an agent entry. The Bash classifier names the files written by `sed -i`, `perl -i`,
+`git checkout -- FILE`, `git restore FILE`, `open(path, 'w')` and `Path(path).write_text`, and strips `./`, so
+existing scope and forbidden-path checks catch these detours. Entries denied since the user's last prompt are kept
+in `denied_this_turn`. A later advisory call on one of them gives the user a `systemMessage` and is logged as
+`denied_then_run`. The advisor's trajectory slice labels non-human user-role turns and `split_third_party` spans
+`[external]`.
