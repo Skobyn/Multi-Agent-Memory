@@ -71,6 +71,16 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    cwd: str = ""   # project root, so a Bash command's absolute paths can be matched against relative globs
+
+    def targets(self) -> list[str]:
+        """Files the change writes: the tool's path, or the paths a writing Bash command names, made relative to the
+        project like an Edit's ``file_path`` (an absolute ``sed -i /repo/src/auth.py`` must match ``src/auth.py``)."""
+        if self.path:
+            return [self.path]
+        if self.tool != "Bash":
+            return []
+        return [_rel(p, self.cwd) if self.cwd else p for p in classify(self.command).paths]
 
     @property
     def is_mutating(self) -> bool:
@@ -144,7 +154,7 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
     ti = tool_input or {}
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
-        return Change(tool=tool, text=cmd, command=cmd)
+        return Change(tool=tool, text=cmd, command=cmd, cwd=cwd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
     if tool == "Write":
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
@@ -167,9 +177,7 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
     if entry.scope.tools and change.tool not in entry.scope.tools:
         return False
     if entry.scope.paths:
-        targets = [change.path] if change.path else []
-        if change.tool == "Bash":
-            targets = classify(change.command).paths
+        targets = change.targets()
         if not targets:
             return False
         return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
@@ -188,8 +196,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
             elif kind == "path_glob_forbidden":
-                paths = [change.path] if change.path else (classify(change.command).paths if change.tool == "Bash" else [])
-                for p in paths:
+                for p in change.targets():
                     if _match_glob(p, f["glob"]):
                         trips.append(Trip(entry.id, kind, f"path {p} matches forbidden glob {f['glob']}"))
             elif kind == "path_glob_required_with" and change.tool == "Write" and change.is_new_file and change.path \
