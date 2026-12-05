@@ -251,6 +251,10 @@ def test_gate_model_path_through_hook(cfg, store, monkeypatch):
     assert "D-0001" in out.get("systemMessage", "")   # the user learns of the deny whatever the agent says
     rec = _logged(cfg, "gate")[-1]
     assert rec["tier_reached"] == 3 and rec["conflicts"] == ["D-0001"] and rec["advisor"]["verdict"] == "conflict"
+    from epistemic_monitor.store import LedgerStore
+    st = LedgerStore(cfg)
+    assert not st.get_state("s1", "last_advice", "")   # the withheld hint is not fed back as last advice
+    st.close()
 
 
 def test_stop_turn_check_blocks_once(cfg, store, monkeypatch):

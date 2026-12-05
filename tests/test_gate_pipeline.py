@@ -295,3 +295,28 @@ def test_path_scoped_entry_sees_sed_and_python_writes(cfg, store):
     for cmd in ("sed -i s/a/b/ third_party/x.py", "python3 -c \"open('third_party/x.py','w').write('1')\""):
         res = pipe.evaluate("Bash", {"command": cmd}, "s1")
         assert e.id in res.candidates and res.decision == "deny", cmd
+
+
+def test_advisor_error_after_a_conflict_keeps_the_entry_off_cooldown(cfg, store):
+    # review of the diff: conflict -> error -> the third identical call found the entry on cooldown and was allowed
+    e = make_entry(store, statement="Never change the retry policy in the HTTP client.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "reason": "r"}, "not json", {"verdict": "conflict", "entry_ids": [e.id], "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist: list = []
+    decisions = []
+    for _ in range(3):
+        res = pipe.evaluate("Edit", _edit("retries = 0", "src/http.py"), "s1", history=list(hist))
+        decisions.append(res.decision)
+        hist.append({"tool": "Edit", "path": "src/http.py", "mutating": True, "decision": res.decision})
+    assert len(llm.calls) == 3 and decisions[0] == "deny" and decisions[2] == "deny"
+
+
+def test_conflict_without_ids_cites_only_what_the_advisor_was_shown(cfg, store):
+    a = make_entry(store, type="process", statement="Run pytest before every commit.")
+    b = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    store.set_state("s1", "advisor_last_call", {b.id: 0})
+    store.set_state("s1", "advisor_last_verdict", {b.id: "consistent"})
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [], "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(by_id={b.id: 0.8}, default=0.1), llm=llm)
+    res = pipe.evaluate("Bash", {"command": "git commit -am 'postgres'"}, "s1", history=[{"tool": "Bash", "command": "ls"}])
+    assert b.id not in res.conflicts and a.id in res.conflicts

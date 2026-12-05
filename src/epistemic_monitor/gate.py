@@ -559,10 +559,13 @@ class GatePipeline:
             if mode == "flagged":   # the first-write briefing is not a conflict review and must not put entries on cooldown
                 verdict = (res.advisor or {}).get("verdict")
                 named = set((res.advisor or {}).get("entry_ids") or [])
+                judged = "verdict" in (res.advisor or {}) and not (res.advisor or {}).get("unparsed")
                 for e in to_advise:
+                    if not judged:
+                        continue  # an error or unparsed reply judged nothing: keep the entry's last verdict, no cooldown
                     last_calls[e.id] = step
                     in_conflict = verdict in ("conflict", "supersede_proposed") and (not named or e.id in named)
-                    last_verdicts[e.id] = "conflict" if in_conflict else ("error" if "verdict" not in (res.advisor or {}) else "consistent")
+                    last_verdicts[e.id] = "conflict" if in_conflict else "consistent"
                 self.store.set_state(session_id, "advisor_last_call", last_calls)
                 self.store.set_state(session_id, "advisor_last_verdict", last_verdicts)
 
@@ -580,7 +583,7 @@ class GatePipeline:
                 res.notes.append(f"{eid}: flagged at p={p}, not shown to the advisor, uncalibrated and below {min_p}; advisory only")
         if res.advisor and "verdict" in res.advisor:
             if res.advisor["verdict"] in ("conflict", "supersede_proposed"):
-                conflicts |= set(res.advisor["entry_ids"]) or (set(res.flagged) & advised) or set(res.flagged)
+                conflicts |= set(res.advisor["entry_ids"]) or advised
             else:
                 # A consistent verdict clears model flags (Tier 0 trips remain), except where the advisor may have
                 # been talked out of a user rule: its payload carries agent entries and up to 8000 chars of

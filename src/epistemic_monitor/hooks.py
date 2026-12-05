@@ -570,7 +570,8 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    if result.advisor and result.advisor.get("next_step") and result.decision != "deny":
+        # a next step withheld from a deny must not come back as the advisor's own last advice beside the detour
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":

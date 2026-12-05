@@ -83,6 +83,9 @@ def _inplace_targets(rest: str) -> list[str]:
         if t in ("-e", "--expression", "-f", "--file"):
             script_given, skip = True, True
             continue
+        if t.startswith(("--expression=", "--file=")):
+            script_given = True
+            continue
         if t == "":
             continue  # BSD ``sed -i ''``: the empty backup suffix
         if t.startswith("-"):
@@ -113,9 +116,9 @@ def classify(command: str) -> Classification:
                 found = _inplace_targets(re.sub(r"^\S*", "", command[m.end():], count=1))  # rest of the -i token
             elif name == "py_write":
                 found = _PY_OPEN.findall(command)
-            extra = [x for x in found if not _is_non_source(x)]
-            if found and not extra:
-                continue  # every named target is outside the source tree (e.g. sed -i ... /tmp/x)
+            # extracted targets only add paths for scope matching; they never downgrade the verdict, because a
+            # misparse (a quoted script with `;`, `--expression=`, `/tmp/../src`) must fail toward writes_source
+            extra = [x for x in found if ".." in x or not _is_non_source(x)]
             hits.append(name)
             if p:
                 paths.append(p)
