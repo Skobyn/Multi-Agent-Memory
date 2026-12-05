@@ -575,6 +575,9 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
+        # the user learns of every deny directly, whatever the agent's later reply says about it; in headless, SDK and
+        # subagent runs a denied call is otherwise invisible to them (2611.37500, review 2026-12-05)
+        output["systemMessage"] = f"Epistemic monitor denied a {tool} call citing {', '.join(result.conflicts)}."
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):

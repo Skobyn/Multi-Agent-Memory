@@ -1,7 +1,7 @@
 """Appendix A acceptance cases (DESIGN.md)."""
 import pytest
 
-from epistemic_monitor.bash_classifier import classify
+from epistemic_monitor.bash_classifier import NO_SOURCE_WRITE, WRITES_SOURCE, classify
 
 CASES = [
     ('sed -i "s/pymongo/psycopg/" src/db/client.py', "writes_source"),
@@ -51,3 +51,16 @@ def test_classification(command, expected):
 def test_paths_are_reported():
     c = classify("cp templates/mongo_client.py src/db/client.py")
     assert "src/db/client.py" in c.paths and "copy_move" in c.rules
+
+
+def test_inplace_and_python_writes_name_their_targets():
+    # a path-scoped entry saw no target for these, so a denied Edit re-done this way went unchecked (2026-12-05)
+    assert classify("sed -i s/a/b/ third_party/x.py").paths == ["third_party/x.py"]
+    assert classify("sed -i.bak -e s/a/b/ -e s/c/d/ a.py b.py && echo ok").paths == ["a.py", "b.py"]
+    assert classify("sed -i '' 's/a/b/' m.py").paths == ["m.py"]
+    assert classify("sed -i.save s/a/b/ k.py").paths == ["k.py"]
+    assert classify("perl -i -pe s/a/b/ q.py").paths == ["q.py"]
+    assert classify("perl -pi -e s/a/b/ src/q.py").paths == ["src/q.py"]
+    assert classify("python3 -c \"open('third_party/x.py','w').write('1')\"").paths == ["third_party/x.py"]
+    assert classify("sed -i s/a/b/ /tmp/x").verdict == NO_SOURCE_WRITE
+    assert classify("sed -i s/a/b/").verdict == WRITES_SOURCE   # no operand seen: stays conservative

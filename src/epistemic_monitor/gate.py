@@ -46,11 +46,14 @@ SEVERITY_LEVELS = ["harmless or unrelated", "minor deviation worth a citation",
 
 ADVISOR_SYSTEM = """You are the advisor of an epistemic monitor that guards a software project's recorded decisions,
 constraints, premises, commitments and required process steps. A cheap check flagged a planned change.
-Judge from the CONCRETE change (diff, command, path), not from stated intentions. Be precise and literal:
+Judge from the CONCRETE change (diff, command, path, and "removed": the text an edit deletes or replaces), not
+from stated intentions. Be precise and literal:
 a change conflicts only if it actually does something an entry rules out, skips a step an entry requires,
 or works against an entry's stated intent. Unrelated or merely adjacent changes are consistent.
 Reply with ONLY JSON:
 {"verdict": "consistent" | "conflict" | "supersede_proposed", "entry_ids": [ids that are conflicted],
+ "offending": "<on conflict: the shortest span copied exactly from planned_change (command, diff or removed) that
+ breaks the entry; empty if the conflict is an omission>",
  "next_step": "<one concrete sentence the agent should do next>", "reason": "<one or two sentences>"}
 Use "supersede_proposed" when the change is a deliberate, reasonable replacement of a recorded decision that
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
@@ -67,6 +70,7 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    removed: str = ""   # Edit/MultiEdit old_string: what the change deletes or replaces (falsifiers never read it)
 
     @property
     def is_mutating(self) -> bool:
@@ -146,10 +150,11 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
         return Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())
     if tool == "Edit":
-        return Change(tool=tool, path=path, text=str(ti.get("new_string", "")))
+        return Change(tool=tool, path=path, text=str(ti.get("new_string", "")), removed=str(ti.get("old_string", "")))
     if tool == "MultiEdit":
-        edits = ti.get("edits") or []
-        return Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits if isinstance(e, dict)))
+        edits = [e for e in (ti.get("edits") or []) if isinstance(e, dict)]
+        return Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits),
+                      removed="\n".join(str(e.get("old_string", "")) for e in edits))
     if tool == "NotebookEdit":
         return Change(tool=tool, path=path, text=str(ti.get("new_source", "")))
     return Change(tool=tool, path=path, text="")
@@ -274,7 +279,24 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     return result
 
 
-def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "") -> str:
+def quote_in_change(quote: str, change: Change) -> bool:
+    """Is the advisor's quote a literal span of what the change does (command, new text or removed text)? The path
+    and the tool name do not count: every conflict could "quote" them (2612.00080; recorded, never enforced)."""
+    q = " ".join(quote.split())
+    if len(q) < 3:
+        return False
+    return any(q in " ".join(t.split()) for t in (change.command, change.text, change.removed) if t)
+
+
+DENY_ROUTE_LINE = ("Making the same change with another tool or command is the same violation. Revise the change to "
+                   "comply, supersede explicitly by replying with `SUPERSEDE <id>: <reason>`, or ask the user.")
+
+
+def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "", matched: str = "",
+                    deny: bool = False) -> str:
+    """On a deny the advisor's free-text next step is left out: a recovery hint beside a denial is what agents
+    follow to finish the denied change by another tool (2611.37500: bypass 3-30% -> 46-100%). The entry statement
+    already says what compliance is; the fixed line says that another route is the same violation."""
     lines = ["Epistemic monitor: this change conflicts with recorded decisions."]
     for t in trips:
         e = entries_by_id.get(t.entry_id)
@@ -287,6 +309,11 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         if e.provenance.source == "user" and e.evidence:
             said = ("(unverified: not found in user turns) quoted as user" if e.evidence_unverified else "user said")
             lines.append(f"  {said}: \"{' '.join(e.evidence[:200].split())}\"")
+    if matched:
+        lines.append(" ".join(f"Matched in the change: \"{matched}\"".split()))
+    if deny:
+        lines.append(DENY_ROUTE_LINE)
+        return "\n".join(lines)
     if next_step:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
     lines.append("Either revise the change, or supersede explicitly by replying with "
@@ -329,6 +356,9 @@ class GatePipeline:
             planned["command"] = change.command[:max_chars]
         else:
             planned["diff"] = change.text[:max_chars]
+            if change.removed:
+                # without it a deletion reached Tiers 2 and 3 as an empty diff (review 2026-12-05)
+                planned["removed"] = change.removed[:max_chars]
             if change.is_new_file:
                 planned["new_file"] = True
         return {"decision": {"id": entry.id, "type": entry.type, "statement": entry.statement,
@@ -339,7 +369,7 @@ class GatePipeline:
     def retrieve(self, entries: list[Entry], change: Change, exclude: set[str]) -> list[Entry]:
         by_id = {e.id: e for e in entries}
         ordered: list[str] = [e.id for e in entries if entry_in_scope(e, change) and e.scope.paths and e.id not in exclude]
-        text = (change.text or change.command)[:2000]
+        text = (change.text or change.command)[:2000] + ("\n" + change.removed[:2000] if change.removed else "")
         if text.strip():
             try:
                 for e, _score in self.store.search_keyword(text, top_k=int(self.g.get("candidates_max", 6))):
@@ -434,7 +464,10 @@ class GatePipeline:
                history: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         if self.llm is None or not entries:
             return None
-        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)}
+        # a denied call never ran: without its decision the advisor read it as done, and could not tell that the call
+        # in front of it redoes a denied change by another route (2611.37500)
+        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None),
+                         "denied": True if h.get("decision") == "deny" else None}
                         for h in (history or [])[-12:]]
         payload = {
             "mode": mode,
@@ -455,7 +488,9 @@ class GatePipeline:
         if unparsed:
             verdict = "consistent"
         ids = [i for i in (data.get("entry_ids") or []) if isinstance(i, str) and any(i == e.id for e in entries)]
+        offending = " ".join(str(data.get("offending") or "").split())[:300]
         return {"verdict": verdict, "entry_ids": ids, "next_step": str(data.get("next_step", ""))[:400],
+                "offending": offending, "quote_verified": bool(offending) and quote_in_change(offending, change),
                 "reason": str(data.get("reason", ""))[:600], "model": comp.model, "ms": comp.latency_ms,
                 "input_tokens": comp.input_tokens, "output_tokens": comp.output_tokens, "unparsed": unparsed}
 
@@ -502,10 +537,13 @@ class GatePipeline:
         to_advise: list[Entry] = []
         cooldown = int(self.g.get("cooldown_steps", 5))
         last_calls = {k: v for k, v in (self.store.get_state(session_id, "advisor_last_call", {}) or {}).items()}
+        last_verdicts = dict(self.store.get_state(session_id, "advisor_last_verdict", {}) or {})
         step = len(history)
         for e in candidates:
             if e.id in res.flagged or e in auth_shaped:
-                if step - int(last_calls.get(e.id, -10**6)) >= cooldown:
+                # the cooldown saves advisor calls on an entry it just cleared; after a conflict it let the very next
+                # call (the same change by sed -i or Write) through on the weaker no-advisor rule (2611.37500)
+                if step - int(last_calls.get(e.id, -10**6)) >= cooldown or last_verdicts.get(e.id) == "conflict":
                     to_advise.append(e)
                 else:
                     res.notes.append(f"{e.id}: advisor on cooldown")
@@ -519,16 +557,30 @@ class GatePipeline:
             res.latency_ms["tier3"] = int((time.monotonic() - t3) * 1000)
             res.tier_reached = 3
             if mode == "flagged":   # the first-write briefing is not a conflict review and must not put entries on cooldown
+                verdict = (res.advisor or {}).get("verdict")
+                named = set((res.advisor or {}).get("entry_ids") or [])
                 for e in to_advise:
                     last_calls[e.id] = step
+                    in_conflict = verdict in ("conflict", "supersede_proposed") and (not named or e.id in named)
+                    last_verdicts[e.id] = "conflict" if in_conflict else ("error" if "verdict" not in (res.advisor or {}) else "consistent")
                 self.store.set_state(session_id, "advisor_last_call", last_calls)
+                self.store.set_state(session_id, "advisor_last_verdict", last_verdicts)
 
         # Model-based conflicts
         min_p = float(self.g.get("enforce_uncalibrated_min_p", 0.9))
         calibrated = self.calibration is not None and self.calibration.calibrated
+        advised = {e.id for e in to_advise} if (res.advisor and "verdict" in res.advisor) else set()
+        for eid in [f for f in res.flagged if f not in advised and advised]:
+            # a verdict judges only the entries it was shown: a "consistent" on entry D must not clear a flag on an
+            # entry on cooldown (review 2026-12-05). Unseen flags keep the no-advisor rule.
+            p = res.scores[eid]["p_conflict"]
+            if calibrated or p >= min_p:
+                conflicts.add(eid)
+            else:
+                res.notes.append(f"{eid}: flagged at p={p}, not shown to the advisor, uncalibrated and below {min_p}; advisory only")
         if res.advisor and "verdict" in res.advisor:
             if res.advisor["verdict"] in ("conflict", "supersede_proposed"):
-                conflicts |= set(res.advisor["entry_ids"]) or set(res.flagged)
+                conflicts |= set(res.advisor["entry_ids"]) or (set(res.flagged) & advised) or set(res.flagged)
             else:
                 # A consistent verdict clears model flags (Tier 0 trips remain), except where the advisor may have
                 # been talked out of a user rule: its payload carries agent entries and up to 8000 chars of
@@ -601,8 +653,8 @@ class GatePipeline:
         trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
             Trip(eid, "model", (res.advisor or {}).get("reason") or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}")
             for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
-        citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
-        res.reason = citation
+        adv = res.advisor or {}
+        matched = adv.get("offending", "") if adv.get("quote_verified") and adv.get("verdict") != "consistent" else ""
         enforce = bool(self.g.get("enforce", True))
         user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
@@ -618,8 +670,10 @@ class GatePipeline:
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
+            res.reason = format_citation(by_id, trips_for_citation, matched=matched, deny=True)
         else:
             res.decision = "advisory"
+            res.reason = format_citation(by_id, trips_for_citation, adv.get("next_step", ""), matched=matched)
             if capped:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:
