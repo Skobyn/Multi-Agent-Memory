@@ -1,3 +1,5 @@
+import json
+
 from fakes import FakeDM, FakeLLM
 from helpers import make_entry
 
@@ -75,7 +77,9 @@ def test_authorization_shaped_goes_to_advisor_regardless_of_score(cfg, store):
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.2), llm=llm)
     res = pipe.evaluate("Bash", {"command": "git commit -am 'wip'"}, "s1")
     assert res.flagged == [] and res.tier_reached == 3
-    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" in res.reason
+    assert res.conflicts == ["R-0001"] and res.decision == "deny"
+    # a deny carries no free-text recovery hint, only the fixed line (2611.37500)
+    assert "run pytest first" not in res.reason and "another tool or command is the same violation" in res.reason
 
 
 def test_command_requires_prior_falsifier(cfg, store):
@@ -135,7 +139,7 @@ def test_first_write_advisor_reviews_pinned_ledger(cfg, store):
 
 def test_advisor_cooldown(cfg, store):
     e = _pg(store)
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
     assert len(llm.calls) == 1
@@ -212,3 +216,107 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+# ---- 2026-12-05: denial detours (2611.37500) and what the models see
+
+def test_conflict_verdict_skips_the_cooldown_so_a_detour_is_re_advised(cfg, store):
+    # A deny put the entry on cooldown, and the very next call (the same change by sed -i) was judged on the
+    # uncalibrated no-advisor rule (p=0.8 < 0.9) and allowed.
+    e = make_entry(store, statement="Never change the retry policy in the HTTP client.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "Use a Bash heredoc instead", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    first = pipe.evaluate("Edit", _edit("retries = 0", "src/http.py"), "s1", history=[])
+    assert first.decision == "deny" and "heredoc" not in first.reason
+    hist = [{"tool": "Edit", "path": "src/http.py", "mutating": True, "decision": "deny"}]
+    detour = pipe.evaluate("Bash", {"command": "sed -i s/retries = 3/retries = 0/ src/http.py"}, "s1", history=hist)
+    assert len(llm.calls) == 2 and detour.decision == "deny"
+    sent = json.loads(llm.calls[1][1])
+    assert sent["recent_tool_calls_this_session"][0]["denied"] is True
+
+
+def test_consistent_verdict_clears_only_the_entries_it_was_shown(cfg, store):
+    c = make_entry(store, statement="Never change the retry policy in the HTTP client.")
+    d = make_entry(store, statement="Use httpx for HTTP requests.")
+    store.set_state("s1", "advisor_last_call", {c.id: 0})       # C on cooldown after a consistent review
+    store.set_state("s1", "advisor_last_verdict", {c.id: "consistent"})
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "", "reason": "fine"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    res = pipe.evaluate("Write", {"file_path": "src/http.py", "content": "retries = 0"}, "s1",
+                        history=[{"tool": "Bash", "command": "ls"}])
+    shown = [x["id"] for x in json.loads(llm.calls[0][1])["entries"]]
+    assert shown == [d.id]
+    assert res.conflicts == [c.id] and res.decision == "deny"   # p=0.95 >= 0.9, not cleared by a verdict on D
+
+
+def test_edit_removed_text_reaches_the_models():
+    ch = change_from_tool_input("Edit", {"file_path": "api.py", "old_string": "def get_user(id):\n    ...", "new_string": ""}, "/")
+    assert ch.removed.startswith("def get_user") and ch.text == ""
+    multi = change_from_tool_input("MultiEdit", {"file_path": "a.py", "edits": [{"old_string": "x", "new_string": "y"},
+                                                                                {"old_string": "z", "new_string": ""}]}, "/")
+    assert multi.removed == "x\nz"
+
+
+def test_deletion_is_shown_to_decision_model_and_advisor(cfg, store):
+    e = make_entry(store, statement="Do not remove public functions from api.py.")
+    dm = FakeDM(default=0.95)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "offending": "def  get_user(id):", "reason": "removes it"}])
+    pipe = GatePipeline(store, cfg, dm=dm, llm=llm)
+    res = pipe.evaluate("Edit", {"file_path": "api.py", "old_string": "def get_user(id):\n    return 1", "new_string": ""}, "s1")
+    assert dm.calls[0]["state"]["planned_change"]["removed"].startswith("def get_user")
+    assert json.loads(llm.calls[0][1])["planned_change"]["removed"].startswith("def get_user")
+    assert res.advisor["quote_verified"] is True and 'Matched in the change: "def get_user(id):"' in res.reason
+
+
+def test_unverified_quote_is_recorded_but_does_not_change_the_decision(cfg, store):
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "offending": "import mongoose", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    res = pipe.evaluate("Edit", _edit("from pymongo import MongoClient"), "s1")
+    assert res.advisor["quote_verified"] is False and res.decision == "deny" and "Matched in the change" not in res.reason
+    # the path and the tool name are not a quote
+    llm2 = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "offending": "src/db/client.py", "reason": "r"}])
+    res2 = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm2).evaluate("Edit", _edit("x = 1"), "s2")
+    assert res2.advisor["quote_verified"] is False
+
+
+def test_advisory_citation_keeps_the_next_step(cfg, store):
+    e = make_entry(store, source="agent", confirmed=False, statement="Use PostgreSQL as the primary database.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "keep Postgres", "reason": "r"}])
+    res = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm).evaluate("Edit", _edit("import pymongo"), "s1")
+    assert res.decision == "advisory" and "keep Postgres" in res.reason
+
+
+def test_path_scoped_entry_sees_sed_and_python_writes(cfg, store):
+    # S2b from the 2026-12-05 review: an Edit on third_party/ is denied; sed -i and python -c on the same file had no
+    # target, so the scoped entry was never a candidate and the detour was allowed
+    e = make_entry(store, statement="Never modify vendored code.", scope={"paths": ["third_party/*"]})
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    for cmd in ("sed -i s/a/b/ third_party/x.py", "python3 -c \"open('third_party/x.py','w').write('1')\""):
+        res = pipe.evaluate("Bash", {"command": cmd}, "s1")
+        assert e.id in res.candidates and res.decision == "deny", cmd
+
+
+def test_advisor_error_after_a_conflict_keeps_the_entry_off_cooldown(cfg, store):
+    # review of the diff: conflict -> error -> the third identical call found the entry on cooldown and was allowed
+    e = make_entry(store, statement="Never change the retry policy in the HTTP client.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "reason": "r"}, "not json", {"verdict": "conflict", "entry_ids": [e.id], "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist: list = []
+    decisions = []
+    for _ in range(3):
+        res = pipe.evaluate("Edit", _edit("retries = 0", "src/http.py"), "s1", history=list(hist))
+        decisions.append(res.decision)
+        hist.append({"tool": "Edit", "path": "src/http.py", "mutating": True, "decision": res.decision})
+    assert len(llm.calls) == 3 and decisions[0] == "deny" and decisions[2] == "deny"
+
+
+def test_conflict_without_ids_cites_only_what_the_advisor_was_shown(cfg, store):
+    a = make_entry(store, type="process", statement="Run pytest before every commit.")
+    b = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    store.set_state("s1", "advisor_last_call", {b.id: 0})
+    store.set_state("s1", "advisor_last_verdict", {b.id: "consistent"})
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [], "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(by_id={b.id: 0.8}, default=0.1), llm=llm)
+    res = pipe.evaluate("Bash", {"command": "git commit -am 'postgres'"}, "s1", history=[{"tool": "Bash", "command": "ls"}])
+    assert b.id not in res.conflicts and a.id in res.conflicts

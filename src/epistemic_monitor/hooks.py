@@ -570,11 +570,15 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    if result.advisor and result.advisor.get("next_step") and result.decision != "deny":
+        # a next step withheld from a deny must not come back as the advisor's own last advice beside the detour
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
+        # the user learns of every deny directly, whatever the agent's later reply says about it; in headless, SDK and
+        # subagent runs a denied call is otherwise invisible to them (2611.37500, review 2026-12-05)
+        output["systemMessage"] = f"Epistemic monitor denied a {tool} call citing {', '.join(result.conflicts)}."
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):

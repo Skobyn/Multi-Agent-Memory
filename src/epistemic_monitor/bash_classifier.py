@@ -7,6 +7,7 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -59,6 +60,49 @@ def _is_non_source(path: str) -> bool:
     return bool(_NON_SOURCE_PREFIX.match(path) or _SOURCE_EXCLUDE.search(path) or path == "/dev/null")
 
 
+_SEGMENT_END = re.compile(r'&&|\|\||[;|&\n]')
+_PY_OPEN = re.compile(r'\bopen\(\s*(?:r|f)?[\'"]([^\'"]+)[\'"]\s*,\s*[\'"][wa]\+?[\'"]')
+
+
+def _inplace_targets(rest: str) -> list[str]:
+    """File operands of ``sed -i`` / ``perl -i``: what follows the match up to the end of its shell segment, minus
+    options and the script (the first operand, unless the script came with -e/-E). Without these, a path-scoped
+    entry never sees an in-place edit of a file it covers (review 2026-12-05: a denied Edit re-done as ``sed -i``)."""
+    seg = _SEGMENT_END.split(rest, 1)[0]
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        toks = seg.split()
+    out: list[str] = []
+    script_given = False
+    skip = False
+    for t in toks:
+        if skip:
+            skip = False
+            continue
+        if t in ("-e", "--expression", "-f", "--file"):
+            script_given, skip = True, True
+            continue
+        if t.startswith(("--expression=", "--file=")):
+            script_given = True
+            continue
+        if t == "":
+            continue  # BSD ``sed -i ''``: the empty backup suffix
+        if t.startswith("-"):
+            flags = t[1:]
+            if not t.startswith("--") and not t.startswith("-i") and "." not in flags and ("e" in flags or "f" in flags):
+                # -e / -f bundled (perl -pe, sed -ne): the script is the next word, or attached (-es/a/b/);
+                # a -i suffix such as -i.save is not one
+                script_given = True
+                skip = flags[-1] in "ef"
+            continue
+        if not script_given:
+            script_given = True  # first operand is the script
+            continue
+        out.append(t)
+    return out
+
+
 def classify(command: str) -> Classification:
     hits: list[str] = []
     paths: list[str] = []
@@ -67,9 +111,18 @@ def classify(command: str) -> Classification:
             p = m.groupdict().get("p") if m.groupdict() else None
             if p and _is_non_source(p):
                 continue
+            found: list[str] = []
+            if name in ("sed_inplace", "perl_inplace"):
+                found = _inplace_targets(re.sub(r"^\S*", "", command[m.end():], count=1))  # rest of the -i token
+            elif name == "py_write":
+                found = _PY_OPEN.findall(command)
+            # extracted targets only add paths for scope matching; they never downgrade the verdict, because a
+            # misparse (a quoted script with `;`, `--expression=`, `/tmp/../src`) must fail toward writes_source
+            extra = [x for x in found if ".." in x or not _is_non_source(x)]
             hits.append(name)
             if p:
                 paths.append(p)
+            paths.extend(extra)
     if hits:
         return Classification(WRITES_SOURCE, sorted(set(hits)), sorted(set(paths)))
     if _OPAQUE.search(command) and not _READONLY.match(command):

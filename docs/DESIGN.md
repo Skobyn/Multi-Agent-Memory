@@ -876,3 +876,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-05): denial detours, deletions in view
+
+From `docs/RESEARCH-2026-12-05.md` (2611.37500, 2612.00080). A deny citation carries no advisor next step. It ends
+with a fixed line saying that the same change by another tool or command is the same violation. Advisory citations
+keep the next step. After an advisor conflict verdict on an entry, `gate.cooldown_steps` no longer applies to that
+entry (session state `advisor_last_verdict`). An advisor verdict judges only the entries it was shown, and flags on
+the rest keep the no-advisor rule. The advisor sees which recent calls were denied. Edit/MultiEdit `old_string`
+reaches Tiers 1–3 as `removed`; Tier 0 falsifiers ignore it. The advisor's optional `offending` quote is checked
+against the change, shown when verified and logged as `quote_verified`; it never changes the decision. The Bash
+classifier names the targets of `sed -i`, `perl -i` and `python -c open(..., 'w')`. Every enforced gate deny also
+tells the user, through a `systemMessage`, which entries it cited.
