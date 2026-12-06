@@ -52,6 +52,13 @@ def _status_dict(cfg, store, coverage: bool = True) -> dict:
         except Exception as e:  # noqa: BLE001 - status must always print
             cov = f"unavailable: {type(e).__name__}"
     hook_errors = sum(1 for r in tail if r.get("kind") == "hook" and r.get("ok") is False)
+    try:   # read-only: the mark moves only when SessionStart has told the user
+        finding, _ = store.ledger_mark_check(settle_s=0)
+        integrity = "ok" if not finding else (
+            "rewritten outside the monitor" if finding["kind"] == "rewritten"
+            else f"{len(finding.get('events') or [])} line(s) not written by the monitor")
+    except Exception as e:  # noqa: BLE001
+        integrity = f"unavailable: {type(e).__name__}"
     return {
         "version": __version__, "data_dir": str(cfg.data_dir), "entries": counts,
         "decision_model": f"{cfg.get('decision_model', 'provider')}:{cfg.get('decision_model', 'model')}",
@@ -59,6 +66,7 @@ def _status_dict(cfg, store, coverage: bool = True) -> dict:
         "advisor": f"{cfg.get('advisor', 'provider')}:{cfg.get('advisor', 'model')}",
         "gate_enforce": cfg.get("gate", "enforce"), "recent_events": [r.get("kind") for r in recent],
         "pinned": cfg.pinned_path.exists(), "hook_errors_recent": hook_errors, "gate_coverage": cov,
+        "ledger_integrity": integrity,
     }
 
 

@@ -7,8 +7,11 @@ or audit decision goes to ``interventions.jsonl``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import time
 import sqlite3
 import struct
 from pathlib import Path
@@ -34,6 +37,34 @@ def cosine(a: list[float], b: list[float]) -> float:
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na and nb else 0.0
+
+
+LEDGER_STATE = "_project"
+LEDGER_MARK = "ledger_mark"
+
+
+def _ends_with_newline(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) == b"\n"
+    except OSError:
+        return True
+
+
+def _line_ending_at(data: bytes, end: int) -> bytes | None:
+    """The line whose newline is the byte before ``end``, without the newline; None if no line ends there."""
+    if end <= 0 or end > len(data) or data[end - 1:end] != b"\n":
+        return None
+    start = data.rfind(b"\n", 0, end - 1) + 1
+    return data[start:end - 1]
+
+
+def _tail_mark(data: bytes) -> dict[str, Any] | None:
+    """A mark at the last complete line of ``data``."""
+    end = data.rfind(b"\n") + 1
+    line = _line_ending_at(data, end)
+    return {"end": end, "sha": hashlib.sha256(line).hexdigest()} if line is not None else None
 
 
 class LedgerStore:
@@ -63,6 +94,9 @@ class LedgerStore:
                     session_id TEXT PRIMARY KEY, last_uuid TEXT, updated_at TEXT NOT NULL)"""
             )
             self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS ledger_owned (sha TEXT PRIMARY KEY, end_offset INTEGER NOT NULL)"""
+            )
+            self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)"""
             )
             self._conn.execute(
@@ -77,8 +111,75 @@ class LedgerStore:
     # ------------------------------------------------------------------ events
     def _append_event(self, event: dict[str, Any]) -> None:
         event = {"ts": now_iso(), **event}
-        with open(self.config.ledger_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        line = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        with open(self.config.ledger_path, "ab") as fh:
+            # A crash mid-write leaves a last line with no newline; appending to it glued the next event onto the
+            # torn one and iter_events dropped both as bad JSON (review 2026-12-06). Start on a fresh line.
+            if fh.tell() > 0 and not _ends_with_newline(self.config.ledger_path):
+                fh.write(b"\n")
+            fh.write(line + b"\n")
+            fh.flush()
+            end = fh.tell()
+        self._advance_ledger_mark(end, line)
+
+    # ---------------------------------------------------------- ledger watermark (review 2026-12-06, idea B)
+    # Every line the monitor appends is recorded in index.db (``ledger_owned``: hash of the line, offset where it
+    # ends). A check walks the bytes past the last verified offset: a line with no record was not written through
+    # this class. A file shorter than the verified offset, or a different line ending there, was truncated or edited.
+    # Ownership is per line, so concurrent hooks may append and record in any order, and a later append by the
+    # monitor cannot hide a foreign line. Keyless and same-uid, so it is evidence, not a lock: an agent that rewrites
+    # index.db too passes (LongMemOS, arXiv 2612.04831, verifies its append-only store the same way).
+    def _advance_ledger_mark(self, end: int, line: bytes) -> None:
+        try:
+            with self._conn:
+                self._conn.execute("INSERT OR REPLACE INTO ledger_owned (sha, end_offset) VALUES (?, ?)",
+                                   (hashlib.sha256(line).hexdigest(), end))
+        except sqlite3.Error:
+            pass
+
+    def ledger_mark_check(self, settle_s: float = 5.0) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """``(finding, new_mark)``. ``finding`` is None when ledger.jsonl holds only lines the monitor wrote since
+        the last verified offset; otherwise ``{"kind": "appended", "events": [...]}`` or ``{"kind": "rewritten",
+        ...}``. ``new_mark`` is recorded with ``set_ledger_mark`` once the finding has been reported (None: leave
+        it). The first check on a ledger with no mark records a baseline and reports nothing. A file modified in the
+        last ``settle_s`` seconds is left for the next check: a hook may have appended and not yet recorded it."""
+        path = self.config.ledger_path
+        try:
+            st = path.stat()
+        except OSError:
+            return None, None
+        if settle_s > 0 and time.time() - st.st_mtime < settle_s:
+            return None, None
+        data = path.read_bytes()
+        here = _tail_mark(data)
+        prev = self.get_state(LEDGER_STATE, LEDGER_MARK)
+        if not prev:
+            return None, here
+        end, sha = int(prev.get("end") or 0), str(prev.get("sha") or "")
+        at = _line_ending_at(data, end) if end else b""
+        if at is None or (end and hashlib.sha256(at).hexdigest() != sha):
+            return {"kind": "rewritten", "size": len(data), "mark": end}, here
+        owned = {r[0] for r in self._conn.execute("SELECT sha FROM ledger_owned WHERE end_offset > ?", (end,))}
+        foreign: list[dict[str, Any]] = []
+        for raw in data[end:].split(b"\n"):
+            body = raw.strip()
+            if not body or hashlib.sha256(raw).hexdigest() in owned:
+                continue
+            try:
+                ev = json.loads(body)
+            except ValueError:
+                ev = None
+            foreign.append(ev if isinstance(ev, dict) else {"event": "unparseable"})
+        if not foreign:
+            return None, (here if here and here["end"] != end else None)
+        return {"kind": "appended", "events": foreign}, here
+
+    def set_ledger_mark(self, mark: dict[str, Any] | None) -> None:
+        if not mark:
+            return
+        self.set_state(LEDGER_STATE, LEDGER_MARK, mark)
+        with self._conn:
+            self._conn.execute("DELETE FROM ledger_owned WHERE end_offset <= ?", (int(mark.get("end") or 0),))
 
     def iter_events(self) -> Iterable[dict[str, Any]]:
         if not self.config.ledger_path.exists():

@@ -275,22 +275,64 @@ def write_status(cfg: Config, session_id: str = "") -> dict[str, Any]:
     return status
 
 
-def _mirror_memory_md(cfg: Config, pinned: str, max_lines: int = 40) -> None:
+PROJECT_STATE = selfguard.PROJECT_STATE
+MIRROR_START, MIRROR_END = "<!-- epistemic-monitor:start -->", "<!-- epistemic-monitor:end -->"
+MIRROR_STATE_KEY = "mirror_block_sha"
+
+
+def mirror_block(text: str) -> str | None:
+    """The monitor's block in a MEMORY.md text, markers included, or None."""
+    if MIRROR_START not in text:
+        return None
+    pre, rest = text.split(MIRROR_START, 1)
+    if MIRROR_END not in rest:
+        return None
+    return MIRROR_START + rest.split(MIRROR_END, 1)[0] + MIRROR_END
+
+
+def _block_sha(block: str) -> str:
+    return hashlib.sha256(block.encode("utf-8")).hexdigest()[:32]
+
+
+def _mirror_memory_md(cfg: Config, pinned: str, max_lines: int = 40, store: LedgerStore | None = None) -> None:
     """Maintain a bounded section in Claude Code's auto-memory index so the ledger
-    survives even if hooks are disabled. Never creates MEMORY.md on its own."""
+    survives even if hooks are disabled. Never creates MEMORY.md on its own. Records a hash of the block it wrote,
+    so that SessionStart can tell an edit by anyone else from a ledger change (review 2026-12-06, idea A)."""
     path = cfg.memory_md_path
     if not path.exists():
         return
-    start, end = "<!-- epistemic-monitor:start -->", "<!-- epistemic-monitor:end -->"
-    block = "\n".join([start, *pinned.splitlines()[:max_lines], end])
+    block = "\n".join([MIRROR_START, *pinned.splitlines()[:max_lines], MIRROR_END])
     old = path.read_text(encoding="utf-8")
-    if start in old and end in old:
-        pre, rest = old.split(start, 1)
-        _, post = rest.split(end, 1)
+    if mirror_block(old) is not None:
+        pre, rest = old.split(MIRROR_START, 1)
+        _, post = rest.split(MIRROR_END, 1)
         text = pre + block + post
     else:
         text = old.rstrip() + "\n\n" + block + "\n"
     _write_if_changed(path, text, old)
+    if store is not None:
+        try:
+            store.set_state(PROJECT_STATE, MIRROR_STATE_KEY, _block_sha(block))
+        except Exception:  # noqa: BLE001 - observability only
+            pass
+
+
+def mirror_check(cfg: Config, store: LedgerStore) -> str | None:
+    """What happened to the MEMORY.md mirror block since the monitor last wrote it: "edited", "removed" or None.
+    Claude Code and the agent edit MEMORY.md freely; only the block between the monitor's markers is checked."""
+    if not cfg.get("pinning", "mirror_memory_md", True):
+        return None
+    want = store.get_state(PROJECT_STATE, MIRROR_STATE_KEY)
+    if not want:
+        return None
+    try:
+        text = cfg.memory_md_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    block = mirror_block(text)
+    if block is None:
+        return "removed"
+    return "edited" if _block_sha(block) != want else None
 
 
 def _write_if_changed(path: Path, text: str, old: str | None = None) -> bool:
@@ -339,7 +381,7 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
     _write_if_changed(cfg.pinned_path, pinned)
     store.dirty = False
     if cfg.get("pinning", "mirror_memory_md", True):
-        _mirror_memory_md(cfg, pinned)
+        _mirror_memory_md(cfg, pinned, store=store)
     return pinned
 
 
@@ -777,10 +819,62 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
     return out
 
 
+def _ledger_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | None, dict[str, Any] | None]:
+    """(notice for the user, mark to record once delivered): lines in ledger.jsonl the monitor did not write."""
+    try:
+        finding, mark = store.ledger_mark_check()
+    except Exception:  # noqa: BLE001 - observability only
+        return None, None
+    if not finding:
+        return None, mark
+    path = cfg.ledger_path
+    if finding["kind"] == "rewritten":
+        store.log_intervention({"kind": "monitor_tamper", "what": "ledger_rewritten", "session_id": sid,
+                                "size": finding.get("size"), "mark": finding.get("mark")})
+        return (f"Epistemic monitor: {path} was truncated or edited outside the monitor since its last write. The "
+                "active ledger (index.db) is unchanged, but rebuilding it would replay the edited file. If you did not "
+                "edit it, check the file against `em-hook ledger list --all`."), mark
+    events = finding.get("events") or []
+    kinds = sorted({str(e.get("event") or "?") for e in events})
+    user = [e for e in events if e.get("by") == "user" or (e.get("event") == "entry_add" and
+            ((e.get("entry") or {}).get("provenance") or {}).get("source") == "user")]
+    store.log_intervention({"kind": "monitor_tamper", "what": "ledger_appended", "session_id": sid,
+                            "events": len(events), "event_kinds": kinds, "user_authority": len(user)})
+    named = ", ".join(sorted({str(e.get("old") or e.get("id") or (e.get("entry") or {}).get("id") or "?") for e in user}))
+    return (f"Epistemic monitor: {path} holds {len(events)} line(s) the monitor did not write ({', '.join(kinds)})"
+            + (f", {len(user)} of them claiming user authority ({named})" if user else "")
+            + ". They are not in the active ledger, but would take effect if index.db is rebuilt. If you did not add "
+            "them, remove them from the file."), mark
+
+
+def _mirror_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | None, str | None]:
+    """(agent note, user note) when the MEMORY.md mirror block was changed by someone else; the block is restored
+    from the ledger before the notes go out."""
+    try:
+        what = mirror_check(cfg, store)
+        if not what:
+            return None, None
+        write_pinned(cfg, store)
+    except Exception:  # noqa: BLE001
+        return None, None
+    store.log_intervention({"kind": "monitor_tamper", "what": f"mirror_{what}", "session_id": sid,
+                            "file": str(cfg.memory_md_path)})
+    return ("Epistemic monitor: the ledger block in MEMORY.md was " + what + " outside the monitor and has been "
+            "restored from the ledger. Where an earlier copy of that block differs from this session's ledger "
+            "briefing, the briefing is the record."), (
+            f"Epistemic monitor: the ledger mirror block in {cfg.memory_md_path} was {what} since the monitor last "
+            "wrote it. It has been restored from the ledger.")
+
+
 def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
-    notice, state = _config_notice(cfg, store, _session(payload))
-    out = _with_notes("session_start", _session_start(payload, cfg, store), None, notice)
+    sid = _session(payload)
+    notice, state = _config_notice(cfg, store, sid)
+    ledger_note, mark = _ledger_notice(cfg, store, sid)
+    mirror_agent, mirror_user = _mirror_notice(cfg, store, sid)
+    user_note = "\n".join(n for n in (notice, ledger_note, mirror_user) if n) or None
+    out = _with_notes("session_start", _session_start(payload, cfg, store), mirror_agent, user_note)
     selfguard.commit(store, state)
+    store.set_ledger_mark(mark)
     return out
 
 

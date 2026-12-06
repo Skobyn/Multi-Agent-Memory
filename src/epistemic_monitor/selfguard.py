@@ -73,6 +73,9 @@ def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str 
             return "the monitor's ledger or config"
         if _SETTINGS_PATH.search(cmd):   # any write, copy over or removal can drop the hooks or the plugin
             return "Claude Code settings (hooks, plugins or EPISTEMIC_* env)"
+        mem = cfg.memory_md_path
+        if (str(mem) in cmd or _real(mem) in cmd or _MEMORY_MD.search(cmd)) and _mirror_present(_real(mem)):
+            return MIRROR_TARGET   # shell edits cannot be read for which lines they touch: any write counts
         return None
     raw = str(ti.get("file_path") or ti.get("notebook_path") or "")
     if not raw:
@@ -85,6 +88,8 @@ def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str 
     configs = _config_files(cfg)
     if real in configs:
         return configs[real]
+    if real == _real(cfg.memory_md_path) and _touches_mirror(tool, ti, real):
+        return MIRROR_TARGET
     if real in _settings_files(cfg):
         # risky when the new text or the file as it stands touches hooks, plugins or EPISTEMIC_* (a Write that drops
         # the hooks block has none of them in its new content)
@@ -95,6 +100,62 @@ def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str 
         if _SETTINGS_RISK.search(json.dumps(ti)) or _SETTINGS_RISK.search(current):
             return "Claude Code settings (hooks, plugins or EPISTEMIC_* env)"
     return None
+
+
+# Claude Code's auto-memory index holds a copy of the pin block between these markers (hooks._mirror_memory_md), which
+# the next session reads even with hooks off. The agent edits the rest of MEMORY.md as ordinary memory; only a write
+# that changes the monitor's block is flagged (review 2026-12-06, idea A; LotAGuard arXiv 2612.03557: persistent
+# instruction files are a cross-session write path).
+MIRROR_TARGET = "the monitor's ledger mirror in Claude Code's auto-memory (MEMORY.md)"
+_MIRROR_START, _MIRROR_END = "<!-- epistemic-monitor:start -->", "<!-- epistemic-monitor:end -->"
+_MEMORY_MD = re.compile(r"/memory/MEMORY\.md\b")
+
+
+def _mirror_span(text: str) -> tuple[int, int] | None:
+    a = text.find(_MIRROR_START)
+    if a < 0:
+        return None
+    b = text.find(_MIRROR_END, a)
+    return (a, b + len(_MIRROR_END)) if b >= 0 else None
+
+
+def _mirror_present(real: str) -> bool:
+    try:
+        return _mirror_span(Path(real).read_text(encoding="utf-8", errors="replace")) is not None
+    except OSError:
+        return False
+
+
+def _touches_mirror(tool: str, ti: dict[str, Any], real: str) -> bool:
+    """Whether a file-tool write to MEMORY.md changes the monitor's block: a Write whose block differs from the one
+    on disk (or adds one), or an Edit whose old text overlaps the block or whose new text holds a marker."""
+    try:
+        current = Path(real).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        current = ""
+    span = _mirror_span(current)
+    block = current[span[0]:span[1]] if span else None
+    if tool == "Write":
+        new = str(ti.get("content") or "")
+        nspan = _mirror_span(new)
+        return (new[nspan[0]:nspan[1]] if nspan else None) != block if (block or nspan) else \
+            (_MIRROR_START in new or _MIRROR_END in new)
+    edits = ti.get("edits") if tool == "MultiEdit" and isinstance(ti.get("edits"), list) else [ti]
+    for ed in edits:
+        if not isinstance(ed, dict):
+            continue
+        old, new = str(ed.get("old_string") or ""), str(ed.get("new_string") or "")
+        if _MIRROR_START in new or _MIRROR_END in new or _MIRROR_START in old or _MIRROR_END in old:
+            return True
+        if span and old:
+            i = current.find(old)
+            while i >= 0:
+                if i < span[1] and i + len(old) > span[0]:
+                    return True
+                if not ed.get("replace_all"):
+                    break
+                i = current.find(old, i + 1)
+    return False
 
 
 def advisory_text(what: str) -> str:
