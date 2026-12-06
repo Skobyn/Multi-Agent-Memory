@@ -823,28 +823,36 @@ def _ledger_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | Non
     """(notice for the user, mark to record once delivered): lines in ledger.jsonl the monitor did not write."""
     try:
         finding, mark = store.ledger_mark_check()
-    except Exception:  # noqa: BLE001 - observability only
+        if not finding:
+            return None, mark
+        return _ledger_finding_notice(cfg, store, sid, finding), mark
+    except Exception:  # noqa: BLE001 - observability only; a forged line must never break SessionStart
         return None, None
-    if not finding:
-        return None, mark
+
+
+def _d(x: Any) -> dict[str, Any]:
+    return x if isinstance(x, dict) else {}
+
+
+def _ledger_finding_notice(cfg: Config, store: LedgerStore, sid: str, finding: dict[str, Any]) -> str:
     path = cfg.ledger_path
     if finding["kind"] == "rewritten":
         store.log_intervention({"kind": "monitor_tamper", "what": "ledger_rewritten", "session_id": sid,
                                 "size": finding.get("size"), "mark": finding.get("mark")})
         return (f"Epistemic monitor: {path} was truncated or edited outside the monitor since its last write. The "
                 "active ledger (index.db) is unchanged, but rebuilding it would replay the edited file. If you did not "
-                "edit it, check the file against `em-hook ledger list --all`."), mark
-    events = finding.get("events") or []
-    kinds = sorted({str(e.get("event") or "?") for e in events})
+                "edit it, check the file against `em-hook ledger list --all`.")
+    events = [_d(e) for e in finding.get("events") or []]
+    kinds = sorted({str(e.get("event") or "?")[:40] for e in events})
     user = [e for e in events if e.get("by") == "user" or (e.get("event") == "entry_add" and
-            ((e.get("entry") or {}).get("provenance") or {}).get("source") == "user")]
+            _d(_d(e.get("entry")).get("provenance")).get("source") == "user")]
     store.log_intervention({"kind": "monitor_tamper", "what": "ledger_appended", "session_id": sid,
                             "events": len(events), "event_kinds": kinds, "user_authority": len(user)})
-    named = ", ".join(sorted({str(e.get("old") or e.get("id") or (e.get("entry") or {}).get("id") or "?") for e in user}))
+    named = ", ".join(sorted({str(e.get("old") or e.get("id") or _d(e.get("entry")).get("id") or "?")[:20] for e in user})[:10])
     return (f"Epistemic monitor: {path} holds {len(events)} line(s) the monitor did not write ({', '.join(kinds)})"
             + (f", {len(user)} of them claiming user authority ({named})" if user else "")
             + ". They are not in the active ledger, but would take effect if index.db is rebuilt. If you did not add "
-            "them, remove them from the file."), mark
+            "them, remove them from the file.")
 
 
 def _mirror_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | None, str | None]:
@@ -855,10 +863,10 @@ def _mirror_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | Non
         if not what:
             return None, None
         write_pinned(cfg, store)
+        store.log_intervention({"kind": "monitor_tamper", "what": f"mirror_{what}", "session_id": sid,
+                                "file": str(cfg.memory_md_path)})
     except Exception:  # noqa: BLE001
         return None, None
-    store.log_intervention({"kind": "monitor_tamper", "what": f"mirror_{what}", "session_id": sid,
-                            "file": str(cfg.memory_md_path)})
     return ("Epistemic monitor: the ledger block in MEMORY.md was " + what + " outside the monitor and has been "
             "restored from the ledger. Where an earlier copy of that block differs from this session's ledger "
             "briefing, the briefing is the record."), (
@@ -872,9 +880,19 @@ def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     ledger_note, mark = _ledger_notice(cfg, store, sid)
     mirror_agent, mirror_user = _mirror_notice(cfg, store, sid)
     user_note = "\n".join(n for n in (notice, ledger_note, mirror_user) if n) or None
-    out = _with_notes("session_start", _session_start(payload, cfg, store), mirror_agent, user_note)
+    out = _session_start(payload, cfg, store)
+    if mirror_agent:   # ahead of the briefing, which can fill the 10,000-character context on its own
+        out = _with_notes("session_start", out, None, None) or {}
+        hso = dict(out.get("hookSpecificOutput") or {"hookEventName": hooklib.HOOK_EVENT_NAMES["session_start"]})
+        hso["additionalContext"] = (mirror_agent + ("\n\n" + str(hso["additionalContext"])
+                                                    if hso.get("additionalContext") else ""))[:10000]
+        out["hookSpecificOutput"] = hso
+    out = _with_notes("session_start", out, None, user_note)
     selfguard.commit(store, state)
-    store.set_ledger_mark(mark)
+    try:
+        store.set_ledger_mark(mark)
+    except Exception:  # noqa: BLE001 - the notice repeats next session rather than breaking this one
+        pass
     return out
 
 

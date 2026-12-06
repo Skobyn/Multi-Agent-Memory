@@ -108,7 +108,7 @@ def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str 
 # instruction files are a cross-session write path).
 MIRROR_TARGET = "the monitor's ledger mirror in Claude Code's auto-memory (MEMORY.md)"
 _MIRROR_START, _MIRROR_END = "<!-- epistemic-monitor:start -->", "<!-- epistemic-monitor:end -->"
-_MEMORY_MD = re.compile(r"/memory/MEMORY\.md\b")
+_MEMORY_MD = re.compile(r"\bMEMORY\.md\b")
 
 
 def _mirror_span(text: str) -> tuple[int, int] | None:
@@ -141,21 +141,17 @@ def _touches_mirror(tool: str, ti: dict[str, Any], real: str) -> bool:
         return (new[nspan[0]:nspan[1]] if nspan else None) != block if (block or nspan) else \
             (_MIRROR_START in new or _MIRROR_END in new)
     edits = ti.get("edits") if tool == "MultiEdit" and isinstance(ti.get("edits"), list) else [ti]
-    for ed in edits:
+    text = current
+    for ed in edits:   # apply the edits as the tool would, then compare the block: appending after it is not a change
         if not isinstance(ed, dict):
             continue
         old, new = str(ed.get("old_string") or ""), str(ed.get("new_string") or "")
-        if _MIRROR_START in new or _MIRROR_END in new or _MIRROR_START in old or _MIRROR_END in old:
-            return True
-        if span and old:
-            i = current.find(old)
-            while i >= 0:
-                if i < span[1] and i + len(old) > span[0]:
-                    return True
-                if not ed.get("replace_all"):
-                    break
-                i = current.find(old, i + 1)
-    return False
+        if not old:
+            continue
+        text = text.replace(old, new) if ed.get("replace_all") else text.replace(old, new, 1)
+    nspan = _mirror_span(text)
+    after = text[nspan[0]:nspan[1]] if nspan else None
+    return after != block or (block is None and (_MIRROR_START in text or _MIRROR_END in text))
 
 
 def advisory_text(what: str) -> str:

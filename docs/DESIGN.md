@@ -876,3 +876,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-06): ledger lines the monitor did not write, the MEMORY.md mirror block
+
+From `docs/RESEARCH-2026-12-06.md` (2612.03557, 2612.04831). `_append_event` records each line it appends in
+`index.db` (`ledger_lines`: end offset and SHA-256) and terminates a torn last line first. SessionStart and
+`status` compare `ledger.jsonl` with a verified mark (an offset, plus a hash of the prefix up to it). A changed
+prefix is reported as `ledger_rewritten`. A complete line past the mark with no record at its offset is reported as
+`ledger_appended`, naming any events that claim user authority. The user is told once and nothing is denied. Files
+modified in the last 5 s wait for the next check. `_mirror_memory_md` records a hash of the block it writes, and
+SessionStart restores a block that was edited or removed by anyone else, with a user `systemMessage` and an agent
+note placed ahead of the briefing. `selfguard.protected_target` flags MEMORY.md writes that change the block.
