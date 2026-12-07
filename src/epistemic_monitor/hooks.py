@@ -26,7 +26,7 @@ from .decision_model import make_decision_model
 from .embeddings import make_embedder
 from .extractor import Extractor
 from .calibration import load_calibration
-from .gate import EXTRACTION_INFLIGHT, GatePipeline
+from .gate import EXTRACTION_INFLIGHT, GatePipeline, advisor_text_usable
 from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
@@ -570,7 +570,7 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    if result.advisor and result.advisor.get("next_step") and advisor_text_usable(result.advisor):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":
@@ -761,6 +761,40 @@ def _config_notice(cfg: Config, store: LedgerStore, sid: str) -> tuple[str | Non
     return selfguard.change_notice(changed, cfg), state
 
 
+def _rebuild_notice(store: LedgerStore) -> str | None:
+    """User notice, once, when index.db was rebuilt from ledger.jsonl (index.db deleted or emptied). Replay keeps the
+    authority rule, but a hand-written ``by: "user"`` line still replays as the user's, so the user is shown what the
+    log says they revoked. Cleared by ``_clear_rebuild_notice`` after the hook's output is built."""
+    from .store import PROJECT_STATE, REBUILD_NOTICE_KEY
+    try:
+        r = store.get_state(PROJECT_STATE, REBUILD_NOTICE_KEY) or {}
+    except Exception:  # noqa: BLE001 - observability only
+        return None
+    if not r:
+        return None
+    msg = f"Epistemic monitor: its index was rebuilt from ledger.jsonl ({int(r.get('events', 0))} events)."
+    revoked = sorted(set(r.get("user_revocations") or []))
+    if revoked:
+        msg += (" The log records you revoking " + ", ".join(revoked[:12]) + (" and more" if len(revoked) > 12 else "")
+                + "; if you did not, run `em ledger list --all` and restore them.")
+    refused = r.get("refused") or []
+    if refused:
+        ids = sorted({str(x.get("entry")) for x in refused})
+        msg += (f" {len(refused)} event(s) that would have weakened your rules without your authority were not "
+                "applied: " + ", ".join(ids[:12]) + ".")
+    return msg
+
+
+def _clear_rebuild_notice(store: LedgerStore, notice: str | None) -> None:
+    if notice:
+        from .store import PROJECT_STATE, REBUILD_NOTICE_KEY
+        store.set_state(PROJECT_STATE, REBUILD_NOTICE_KEY, {})
+
+
+def _join(*notes: str | None) -> str | None:
+    return "\n".join(n for n in notes if n) or None
+
+
 def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | None, user_note: str | None) -> dict[str, Any] | None:
     """Add an agent-facing note (additionalContext, or the deny reason) and a user-facing ``systemMessage``."""
     if not agent_note and not user_note:
@@ -779,8 +813,10 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
 
 def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     notice, state = _config_notice(cfg, store, _session(payload))
-    out = _with_notes("session_start", _session_start(payload, cfg, store), None, notice)
+    rebuilt = _rebuild_notice(store)
+    out = _with_notes("session_start", _session_start(payload, cfg, store), None, _join(notice, rebuilt))
     selfguard.commit(store, state)
+    _clear_rebuild_notice(store, rebuilt)
     return out
 
 
@@ -789,6 +825,7 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     config that changed since the last call (checked first, so ``gate.tools = []`` cannot hide its own change)."""
     sid = _session(payload)
     notice, state = _config_notice(cfg, store, sid)
+    rebuilt = _rebuild_notice(store)
     tool = str(payload.get("tool_name") or "")
     target = None
     try:
@@ -801,11 +838,10 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
                                 "session_id": sid, "tool_use_id": payload.get("tool_use_id"), "agent_id": payload.get("agent_id"),
                                 "detail": str(ti.get("command") or ti.get("file_path") or ti.get("notebook_path") or "")[:300]})
     output = _pre_tool_use(payload, cfg, store)
-    user_note = notice
-    if target:
-        user_note = ((notice + "\n") if notice else "") + f"Epistemic monitor: the agent is writing {target} ({tool})."
+    user_note = _join(notice, rebuilt, f"Epistemic monitor: the agent is writing {target} ({tool})." if target else None)
     out = _with_notes("pre_tool_use", output, selfguard.advisory_text(target) if target else notice, user_note)
     selfguard.commit(store, state)   # only now: a gate that raised or was killed leaves the notice to the next call
+    _clear_rebuild_notice(store, rebuilt)
     return out
 
 HANDLERS: dict[str, hooklib.Handler] = {

@@ -17,6 +17,9 @@ from typing import Any, Iterable
 from .config import Config
 from .schema import Entry, TYPE_PREFIX, has_negation, now_iso
 
+PROJECT_STATE = "_project"                 # session_state key for per-project state (as in selfguard)
+REBUILD_NOTICE_KEY = "index_rebuilt"       # pending user notice: index.db was rebuilt from ledger.jsonl
+
 
 def _pack(vec: list[float]) -> bytes:
     return struct.pack(f"<{len(vec)}f", *vec)
@@ -44,6 +47,7 @@ class LedgerStore:
         self._conn = sqlite3.connect(str(config.index_path))
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._create_tables()
+        self.rebuilt: dict[str, Any] | None = None  # set when this process rebuilt index.db from ledger.jsonl
         if self.count_entries() == 0 and config.ledger_path.exists():
             self.rebuild_from_events()
 
@@ -96,20 +100,79 @@ class LedgerStore:
         return out
 
     def rebuild_from_events(self) -> int:
-        """Replay ledger.jsonl into index.db. Returns number of events applied."""
+        """Replay ledger.jsonl into index.db. Returns number of events applied.
+
+        Replay applies the live API's authority rule (``_refusal``), so a line appended to ledger.jsonl by hand
+        cannot do what the API would refuse. What the rebuild did is kept in ``self.rebuilt`` and, when the log was
+        not empty, recorded as a pending user notice (``REBUILD_NOTICE_KEY``)."""
         with self._conn:
             self._conn.execute("DELETE FROM entries")
             self._conn.execute("DELETE FROM entries_fts")
             self._conn.execute("DELETE FROM counters")
-        n = 0
+        n, refused, user_revocations = 0, [], []
         for ev in self.iter_events():
+            why = self._refusal(ev)
+            if why:
+                refused.append({"event": ev.get("event"), "entry": ev.get("old") or ev.get("id")
+                                or (ev.get("entry") or {}).get("id"), "why": why})
+                continue
+            if ev.get("by") == "user" and (ev.get("event") == "supersede" or ev.get("status") == "retired"):
+                user_revocations.append(str(ev.get("old") or ev.get("id")))
             self._apply_event(ev, record=False)
             n += 1
+        self.rebuilt = {"events": n, "refused": refused, "user_revocations": user_revocations}
+        if n or refused:
+            self.log_intervention({"kind": "monitor_tamper", "what": "index_rebuilt", **self.rebuilt})
+            for r in refused:
+                self.log_intervention({"kind": "replay_refused", **r})
+            self.set_state(PROJECT_STATE, REBUILD_NOTICE_KEY, self.rebuilt)
         return n
+
+    # Fields an event may change on a user-authority entry without by="user". The live callers that write
+    # entry_update are confirm (provenance, raising authority), resolve(keep) (depends_on, status active,
+    # last_verified) and drift rebaseline (scope_fingerprint, agent premises only).
+    _FREE_UPDATE_FIELDS = frozenset({"provenance", "last_verified", "depends_on", "status", "scope_fingerprint"})
+
+    def _refusal(self, ev: dict[str, Any]) -> str | None:
+        """Why ``ev`` may not apply, or None. The authority rule (DESIGN §3), enforced on the event itself, not only
+        in the API methods: a user-authority entry is closed, weakened or rewritten only by ``by="user"``. Without
+        this, `rm index.db` plus a hand-appended status/entry_update/supersede line stripped a user rule on the
+        next rebuild (review 2026-12-07)."""
+        kind = ev.get("event")
+        if ev.get("by") == "user":
+            return None
+        if kind == "entry_add":
+            cur = self.get_entry(str((ev.get("entry") or {}).get("id") or ""))
+            return "re-adds a user-authority entry" if cur is not None and cur.user_authority else None
+        target = ev.get("old") if kind == "supersede" else ev.get("id")
+        cur = self.get_entry(str(target or ""))
+        if cur is None or not cur.user_authority:
+            return None
+        if kind == "supersede":
+            return "supersedes a user-authority entry without by=user"
+        if kind == "status":
+            return None if ev.get("status") == "active" else "closes a user-authority entry without by=user"
+        if kind == "entry_update":
+            fields = ev.get("fields") or {}
+            extra = set(fields) - self._FREE_UPDATE_FIELDS
+            if extra:
+                return "rewrites " + ",".join(sorted(extra)) + " of a user-authority entry without by=user"
+            if "status" in fields and fields["status"] != "active":
+                return "closes a user-authority entry without by=user"
+            if "provenance" in fields:
+                prov = fields["provenance"] if isinstance(fields["provenance"], dict) else {}
+                if prov.get("source") != "user" and not prov.get("confirmed_by_user"):
+                    return "lowers the authority of a user-authority entry"
+        return None
 
     def _apply_event(self, ev: dict[str, Any], record: bool = True) -> None:
         kind = ev.get("event")
         if record:
+            why = self._refusal(ev)
+            if why:
+                self.log_intervention({"kind": "event_refused", "event": kind, "entry": ev.get("old") or ev.get("id"),
+                                       "why": why, "session_id": ev.get("session_id", "")})
+                return
             self._append_event(ev)
             self.dirty = True  # ledger changed in this process: pinned.md and the MEMORY.md mirror are stale
         if kind == "entry_add":
@@ -296,7 +359,8 @@ class LedgerStore:
             self.log_intervention({"kind": "confirm_refused", "entry": entry_id, "by": by, "session_id": session_id})
             return False
         d = e.provenance.__dict__ | {"confirmed_by_user": True}
-        self._apply_event({"event": "entry_update", "id": e.id, "fields": {"provenance": d, "last_verified": now_iso()}})
+        self._apply_event({"event": "entry_update", "id": e.id, "fields": {"provenance": d, "last_verified": now_iso()},
+                           "by": by, "session_id": session_id})
         self.log_intervention({"kind": "entry_confirmed", "entry": e.id, "by": by, "session_id": session_id})
         return True
 

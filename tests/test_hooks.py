@@ -238,7 +238,7 @@ def test_gate_advisory_then_enforced(cfg, store, monkeypatch):
 
 def test_gate_model_path_through_hook(cfg, store, monkeypatch):
     """No falsifier: Tier 1 retrieves by keyword, Tier 2 flags, Tier 3 advisor confirms, user-backed -> deny."""
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["D-0001"], "next_step": "keep the Postgres engine", "reason": "switches db"}])
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["D-0001"], "quote": "from pymongo import MongoClient", "next_step": "keep the Postgres engine", "reason": "switches db"}])
     _offline(monkeypatch, llm=llm, dm=FakeDM(default=0.95))
     monkeypatch.setattr(hooks, "make_llm", lambda section: llm)
     make_entry(store)  # PostgreSQL, user, no scope, no falsifiers
