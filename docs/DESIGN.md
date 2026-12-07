@@ -876,3 +876,16 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-07): quoted advisor conflicts, replay keeps the authority rule
+
+From `docs/RESEARCH-2026-12-07.md` (2612.00080, 2611.23346, 2612.04831). The Tier 3 advisor returns a `quote` copied
+from the planned change (the path only when the diff is empty). A conflict verdict whose quote is not in the change
+(`quote_supported`: NFKC, whitespace collapsed, at least 12 characters or the whole target) falls back to the
+no-advisor bar (Tier 0 trip, or Tier 2 flag at calibrated τ or p ≥ `enforce_uncalibrated_min_p`) and is recorded as
+`advisor.unsupported`; its reason and next_step are not cited and not kept as `last_advice`. The advisor can no
+longer make the gate stricter or looser than it is without it. `LedgerStore._refusal` applies the authority rule to
+every event, live and on replay: without `by: "user"` no event supersedes, closes, rewrites, lowers or re-adds a
+user-authority entry (`replay_refused`, `event_refused`). A rebuild of `index.db` from the log is logged as
+`monitor_tamper`/`index_rebuilt` and reported to the user once, naming the entries the log says the user revoked.
+A hash chain was rejected: keyless, recomputable by any writer, and racy across concurrent hooks.

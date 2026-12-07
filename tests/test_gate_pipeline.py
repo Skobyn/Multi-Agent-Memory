@@ -71,7 +71,7 @@ def test_advisor_consistent_clears_model_flag(cfg, store):
 
 def test_authorization_shaped_goes_to_advisor_regardless_of_score(cfg, store):
     make_entry(store, type="process", statement="Run pytest before every commit.")
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["R-0001"], "next_step": "run pytest first", "reason": "commit without tests"}])
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["R-0001"], "quote": "git commit -am 'wip'", "next_step": "run pytest first", "reason": "commit without tests"}])
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.2), llm=llm)
     res = pipe.evaluate("Bash", {"command": "git commit -am 'wip'"}, "s1")
     assert res.flagged == [] and res.tier_reached == 3
