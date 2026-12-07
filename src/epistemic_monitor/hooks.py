@@ -780,8 +780,8 @@ def _rebuild_notice(store: LedgerStore) -> str | None:
     refused = r.get("refused") or []
     if refused:
         ids = sorted({str(x.get("entry")) for x in refused})
-        msg += (f" {len(refused)} event(s) that would have weakened your rules without your authority were not "
-                "applied: " + ", ".join(ids[:12]) + ".")
+        msg += (f" {len(refused)} logged event(s) that would change your rules with no recorded user action were "
+                "not applied: " + ", ".join(ids[:12]) + ".")
     return msg
 
 

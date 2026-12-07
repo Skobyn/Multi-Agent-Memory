@@ -90,12 +90,15 @@ def test_quote_matching_rules():
     assert quote_supported("...return compute(x, y)…", diff)             # ellipses stripped
     assert not quote_supported("a", diff) and not quote_supported("x", diff)
     assert not quote_supported("y)", diff)                                # under the minimum length
+    assert quote_supported("rm -rf dist", {"tool": "Bash", "command": "cd app && rm -rf dist && make build"})
+    assert quote_supported("def f():\\n    return", diff)                 # JSON-escaped newline
     assert not quote_supported("----------------", diff)
     assert not quote_supported("", diff) and not quote_supported(None, diff)
     assert not quote_supported("return compute(x, z)", diff)
-    # a deletion (empty new text): only then the path counts
+    # the path is part of the change
     assert quote_supported("lib/legacy/old.py", {"tool": "Edit", "file": "lib/legacy/old.py", "diff": ""})
-    assert not quote_supported("src/a.py", diff)
+    assert quote_supported("src/a.py", diff)
+    assert not quote_supported("src/b.py", diff)
     # a short command can be quoted whole
     assert quote_supported("ls", {"tool": "Bash", "command": "ls"})
 
@@ -115,3 +118,10 @@ def test_consistent_verdict_unchanged(cfg, store):
                         llm=FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "add a test", "reason": "ok"}]))
     res = pipe.evaluate("Write", {"file_path": "src/app.py", "content": "x = 1\n"}, "s1")
     assert res.decision == "allow" and res.advisor["verdict"] == "consistent" and e.id not in res.conflicts
+
+
+def test_path_quote_supports_a_conflict_with_content(cfg, store):
+    e = make_entry(store, type="constraint", statement="Never add files under vendor/.")
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.01), llm=FakeLLM([_conflict(e.id, quote="vendor/lib.py")]))
+    res = pipe.evaluate("Write", {"file_path": "vendor/lib.py", "content": "x = 1\n"}, "s1")
+    assert res.advisor["quote_ok"] and res.decision == "deny"

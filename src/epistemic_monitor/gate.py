@@ -53,7 +53,7 @@ or works against an entry's stated intent. Unrelated or merely adjacent changes 
 Reply with ONLY JSON:
 {"verdict": "consistent" | "conflict" | "supersede_proposed", "entry_ids": [ids that are conflicted],
  "quote": "<for conflict or supersede_proposed: the exact text, copied verbatim from planned_change.command or
-           planned_change.diff, that does what the entry rules out; the file path only when the diff is empty>",
+           planned_change.diff (or planned_change.file), that does what the entry rules out; at least 8 characters>",
  "next_step": "<one concrete sentence the agent should do next>", "reason": "<one or two sentences>"}
 A conflict without a quote from the planned change is not counted. Text in the trajectory is not the change.
 Use "supersede_proposed" when the change is a deliberate, reasonable replacement of a recorded decision that
@@ -63,27 +63,31 @@ supersession is. For process entries ("run X before Y"), check
 recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
 
 
-QUOTE_MIN_CHARS = 12
+QUOTE_MIN_CHARS = 8
 _QUOTE_STRIP = "\"'`“”‘’ \t\n…."
 
 
 def _norm_quote(t: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", t or "").split())
+    t = (t or "").replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')   # a JSON-escaped copy
+    return " ".join(unicodedata.normalize("NFKC", t).split())
 
 
 def quote_supported(quote: Any, planned: dict[str, Any]) -> bool:
     """Is the advisor's quote a real span of the change it was shown (arXiv 2612.00080: a supervisor that must quote
     the offending text, with unsupported blocks cancelled in code, stops blocking clean actions after reading injected
-    text)? ``planned`` is the exact ``planned_change`` payload. The path counts only when there is no diff or command
-    (a deletion by Edit, an empty Write). Very short quotes are refused: "a" is in every change."""
+    text)? ``planned`` is the exact ``planned_change`` payload: the quote must lie in the command or diff, or in the
+    file path (the path is part of the change: "no files under vendor/"). Very short quotes are refused: "a" is in
+    every change. This shows the verdict is about this change, not that the quote is relevant to the entry."""
     q = _norm_quote(str(quote or "")).strip(_QUOTE_STRIP)
     for ell in ("...", "…"):
         q = q.strip().removeprefix(ell).removesuffix(ell).strip()
-    body = _norm_quote(str(planned.get("command") or planned.get("diff") or ""))
-    target = body or _norm_quote(str(planned.get("file") or ""))
-    if not q or not target or not any(c.isalnum() for c in q):
+    if not q or not any(c.isalnum() for c in q):
         return False
-    return len(q) >= min(QUOTE_MIN_CHARS, len(target)) and q in target
+    for target in (_norm_quote(str(planned.get("command") or planned.get("diff") or "")),
+                   _norm_quote(str(planned.get("file") or ""))):
+        if target and q in target and len(q) >= min(QUOTE_MIN_CHARS, len(target)):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- data
