@@ -649,6 +649,7 @@ environment of the Claude Code process: `TYPESAFE_API_KEY`, `ANTHROPIC_API_KEY`,
     "authorization_shaped_to_advisor": true
   },
   "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": true},
+  "restate": {"enabled": true, "min_growth_bytes": 100000, "max_entries": 8, "max_chars": 1500},
   "audit": {"behavior_watch_batches": 3, "entailment_check": true},
   "extraction": {"incremental": true, "dedup_cosine": 0.92},
   "logging": {"shadow_mode": true}
@@ -876,3 +877,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-08): standing rules restated when far back; invisible characters
+
+From `docs/RESEARCH-2026-12-08.md` (2612.09551, 2612.06851). A second, synchronous `UserPromptSubmit` hook
+(`em-hook restate`, lean imports, no model call) restates the user's verified constraints and process steps as
+`additionalContext` once the transcript has grown by `restate.min_growth_bytes` (100,000) since SessionStart or the
+last restatement. Decisions, unverified quotes, and ids named in a `SUPERSEDE` line of the current prompt are left
+out. It has its own caps (8 entries, 1,500 chars), names the ids it leaves out, and its header says a newer user
+instruction wins. `transcript.strip_hidden` removes tag characters, bidi controls and other invisible format
+characters (keeping ZWJ, ZWNJ and RTL marks) from extracted statements, rationales, evidence and supersede reasons
+before storage, and again when the pin block, briefing and deny citation are rendered. `authority.check` refuses a
+granted user-authority ledger command that contains them.

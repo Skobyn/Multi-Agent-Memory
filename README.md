@@ -82,7 +82,9 @@ What happens during a session: every prompt you send is scanned for durable deci
 (a Haiku-class call that never delays the turn); before each compaction the transcript is captured and
 fully extracted; after each compaction every ledger entry is checked against the summary, first by
 literal anchors, then by a Jev yes/no, and whatever the summary dropped is re-injected verbatim; the
-first three tool batches after a compaction are checked for conflicts with the pinned entries.
+first three tool batches after a compaction are checked for conflicts with the pinned entries. In a long session,
+once your own rules are about 25k tokens back, a small synchronous hook restates them before your next prompt
+(`restate.*`; rules far back in context are broken far more often than rules restated just before the task).
 
 ## Configuration
 

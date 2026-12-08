@@ -2,6 +2,7 @@
 """Hook dispatcher used by hooks/hooks.json.
 
     python3 -I bin/em-hook hook <event>
+    python3 -I bin/em-hook restate      (synchronous UserPromptSubmit: standing rules, when far back)
     python3 -I bin/em-hook status
 
 Adds ``src/`` to sys.path so the plugin runs from a checkout with no install.
@@ -12,6 +13,12 @@ import sys
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+if __name__ == "__main__" and sys.argv[1:] == ["restate"]:
+    # synchronous UserPromptSubmit hook: lean imports (config, store, pinning), not the CLI and its model clients
+    from epistemic_monitor.hooklib import run  # noqa: E402
+    from epistemic_monitor.restate import restate  # noqa: E402
+    sys.exit(run("restate", restate))
 
 from epistemic_monitor.cli import main  # noqa: E402
 

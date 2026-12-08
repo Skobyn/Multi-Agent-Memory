@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 import shlex
 
-from .transcript import split_third_party
+from .transcript import has_hidden, split_third_party
 
 _ID_RE = re.compile(r"\b([DCPKR])-0*(\d{1,6})\b", re.IGNORECASE)
 _CLI_RE = re.compile(r"em-hook|epistemic_monitor|(?:^|[\s;&|(`'\"/])em\s+ledger\b")
@@ -201,6 +201,10 @@ def check(command: str, last_user_text: str | None, used: set[tuple[str, ...]] |
     granted = granted_invocations(last_user_text or "")
     wanted = [inv for inv in invocations(command) if _MARKER_RE.search(" ".join(inv))]
     ok = bool(wanted) and all(inv in granted and inv not in used for inv in wanted)
+    if ok and has_hidden(command):
+        return ("Epistemic monitor: this ledger command acts with the user's authority, and it contains invisible "
+                "characters the user could not see, so what is stored could differ from what the user read. Ask the "
+                "user to type the command again."), []
     if ok and expands(command):
         return ("Epistemic monitor: this ledger command acts with the user's authority, and the shell would expand "
                 "`$` or a backtick in it, so what is stored could differ from what the user typed. Run it with the "

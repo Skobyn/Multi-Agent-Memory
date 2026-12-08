@@ -79,6 +79,28 @@ _INJECTED_PREFIXES = ("<task-notification>", "<system-reminder>", "<agent-messag
 _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
 
 
+# Characters a reader of the ledger cannot see but a model reads (Asynchronous Agentic Poisoning, 2612.06851: hidden
+# markers carried into memory become a trigger when re-injected). Tag characters (ASCII smuggling), bidi embedding /
+# override / isolate controls, soft hyphen, Mongolian vowel separator, invisible operators, word joiner, BOM and the
+# supplementary variation selectors. ZWJ/ZWNJ (emoji, Persian, Indic) and LRM/RLM/ALM (mixed RTL text) are kept.
+_HIDDEN_RE = re.compile("[\U000e0000-\U000e007f‪-‮⁦-⁩­᠎⁠-⁤﻿"
+                        "\U000e0100-\U000e01ef]"
+                        # a run of variation selectors is the emoji-smuggling channel; one after a base char is normal
+                        "|(?<=[︀-️])[︀-️]+")
+
+
+def strip_hidden(text: str) -> tuple[str, int]:
+    """(text without characters the user cannot see, how many were removed). Applied where ledger text is stored and
+    where it is rendered back into a prompt, so a hidden payload cannot ride a visible statement (review 2026-12-08)."""
+    t = str(text or "")
+    clean, n = _HIDDEN_RE.subn("", t)
+    return clean, n
+
+
+def has_hidden(text: str) -> bool:
+    return bool(_HIDDEN_RE.search(str(text or "")))
+
+
 def looks_injected(text: str) -> bool:
     """Fallback for rows without an ``origin`` field: user-role text that opens with a harness envelope. Zero-width
     characters and a BOM in front of the envelope do not hide it."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .schema import Entry
+from .transcript import strip_hidden
 
 _PROVENANCE_RANK = {"user": 0, "hook": 1, "agent": 2, "summary": 3}
 
@@ -64,7 +65,9 @@ def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_
             line += f' (user said: "{e.evidence[:120]}")'
         if e.scope.paths:
             line += f" (scope: {', '.join(e.scope.paths)})"
-        line = " ".join(line.split())  # one entry, one line: a statement cannot start a line of its own
+        # one entry, one line: a statement cannot start a line of its own; and nothing the user cannot see (entries
+        # stored before hidden characters were stripped at extraction, or added through the CLI)
+        line = " ".join(strip_hidden(line)[0].split())
         if not is_hard(e) and (shown >= max_entries or used + len(line) + 1 > max_chars - 200):
             omitted.append(e.id)
             continue
@@ -84,6 +87,6 @@ def render_briefing(entries: list[Entry], orphaned: list[Entry], max_entries: in
                  "Confirm each with `/ledger resolve <id> --keep` or retire it with `/ledger resolve <id> --retire` (a user entry also needs `--by user`, only at the user's request)."]
         for e in orphaned[:10]:
             why = "depends on a superseded entry" if e.status == "orphaned" else "shares scope with a superseded entry"
-            lines.append(f"- {e.id}: {e.statement} ({why})")
+            lines.append(" ".join(strip_hidden(f"- {e.id}: {e.statement} ({why})")[0].split()))
         text = text.rstrip() + "\n" + "\n".join(lines) + "\n"
     return text

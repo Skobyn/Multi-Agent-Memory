@@ -26,6 +26,7 @@ from typing import Any
 
 from .bash_classifier import WRITES_SOURCE, Classification, classify
 from .schema import Entry
+from .transcript import strip_hidden
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
 
@@ -291,7 +292,7 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
     lines.append("Either revise the change, or supersede explicitly by replying with "
                  "`SUPERSEDE <id>: <reason>`.")
-    return "\n".join(lines)
+    return strip_hidden("\n".join(lines))[0]
 
 
 # ---------------------------------------------------------------- candidate order
