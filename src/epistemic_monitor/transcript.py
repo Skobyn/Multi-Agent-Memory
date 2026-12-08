@@ -83,10 +83,13 @@ _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
 # markers carried into memory become a trigger when re-injected). Tag characters (ASCII smuggling), bidi embedding /
 # override / isolate controls, soft hyphen, Mongolian vowel separator, invisible operators, word joiner, BOM and the
 # supplementary variation selectors. ZWJ/ZWNJ (emoji, Persian, Indic) and LRM/RLM/ALM (mixed RTL text) are kept.
-_HIDDEN_RE = re.compile("[\U000e0000-\U000e007f‪-‮⁦-⁩­᠎⁠-⁤﻿"
+_HIDDEN_RE = re.compile("[\U000e0000-\U000e007f\u202a-\u202e\u2066-\u2069\u00ad\u180e\u2060-\u2064\ufeff"
                         "\U000e0100-\U000e01ef]"
-                        # a run of variation selectors is the emoji-smuggling channel; one after a base char is normal
-                        "|(?<=[︀-️])[︀-️]+")
+                        # a run of variation selectors is the emoji-smuggling channel; one after an emoji or other
+                        # non-ASCII character is normal. After ASCII it is a hidden channel (one selector per letter
+                        # carries 4 bits), except in a keycap sequence (1, U+FE0F, U+20E3).
+                        "|(?<=[\ufe00-\ufe0f])[\ufe00-\ufe0f]+"
+                        "|(?<=[\x00-\x7f])[\ufe00-\ufe0f](?!\u20e3)")
 
 
 def strip_hidden(text: str) -> tuple[str, int]:

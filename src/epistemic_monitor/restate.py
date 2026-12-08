@@ -22,7 +22,7 @@ from .config import Config
 from .pinning import is_hard
 from .schema import Entry
 from .store import LedgerStore
-from .transcript import strip_hidden
+from .transcript import own_words, strip_hidden
 
 BASELINE = "restate_baseline_bytes"   # session state: transcript size at the last start, compaction or restatement
 
@@ -96,13 +96,16 @@ def restate(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[st
         return None
     prompt = str(payload.get("prompt") or "")
     # the async extractor hook applies this prompt's SUPERSEDE lines; do not restate a rule the user is retiring now
-    exclude = {m.group(1).upper() for m in _SUPERSEDE_ID_RE.finditer(prompt)}
+    # only the user's own lines count, as in hooks._apply_supersede_lines: a quoted or fenced SUPERSEDE retires nothing
+    exclude = {m.group(1).upper() for m in _SUPERSEDE_ID_RE.finditer(own_words(prompt))}
     entries = restatable(store.active_entries(), exclude)
     text, omitted = render_restatement(entries, int(cfg.get("restate", "max_entries", 8)),
                                        int(cfg.get("restate", "max_chars", 1500)))
-    store.set_state(sid, BASELINE, size)
     if not text:
+        if not exclude:
+            store.set_state(sid, BASELINE, size)   # nothing to restate; with a rule just excluded, check again next prompt
         return None
+    store.set_state(sid, BASELINE, size)
     store.log_intervention({"kind": "restate", "session_id": sid, "growth_bytes": growth,
                             "ids": [e.id for e in entries if e.id not in omitted], "omitted": omitted})
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text[:10000]}}

@@ -176,7 +176,9 @@ def _normalize(s: str) -> str:
 
 
 def _tokens(s: str) -> list[str]:
-    return re.findall(r"\w+", unicodedata.normalize("NFKC", s).casefold())
+    # hidden characters are removed from stored evidence, so they are removed from the text it is checked against too:
+    # a soft hyphen pasted from a web page would otherwise split the user's words and demote their real quote
+    return re.findall(r"\w+", unicodedata.normalize("NFKC", strip_hidden(s)[0]).casefold())
 
 
 EVIDENCE_THRESHOLD = 0.6
