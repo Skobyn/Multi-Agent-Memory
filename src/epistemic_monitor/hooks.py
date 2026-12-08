@@ -31,7 +31,7 @@ from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
-                         rows_to_turns)
+                         rows_to_turns, strip_hidden)
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
 
@@ -58,10 +58,11 @@ def _apply_supersede_lines(text: str, by: str, store: LedgerStore, session_id: s
         if eid not in own_ids:
             store.log_intervention({"kind": "supersede_ignored_quoted", "entry": eid, "by": by, "session_id": session_id})
     for m in _SUPERSEDE_RE.finditer(own):
-        ok = store.supersede(m.group(1).upper(), None, m.group(2).strip(), by=by, session_id=session_id)
+        reason = strip_hidden(m.group(2).strip())[0]  # the stored reason holds only what the author could see
+        ok = store.supersede(m.group(1).upper(), None, reason, by=by, session_id=session_id)
         applied.append({"entry": m.group(1).upper(), "by": by, "ok": ok})
         store.log_intervention({"kind": "supersede", "entry": m.group(1).upper(), "by": by, "ok": ok,
-                                "reason": m.group(2).strip(), "session_id": session_id})
+                                "reason": reason, "session_id": session_id})
     return applied
 
 
@@ -352,6 +353,8 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
     store.log_intervention({"kind": "session_start", "source": source, "active_entries": len(active),
                             "pending_captures": len(pending), "background_pid": pid, "session_id": _session(payload)})
     write_status(cfg, _session(payload))
+    from .restate import set_baseline
+    set_baseline(store, _session(payload), payload.get("transcript_path"))  # the briefing or pin block restates now
     if source == "compact" and cfg.pinned_path.exists():
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
     if not active:

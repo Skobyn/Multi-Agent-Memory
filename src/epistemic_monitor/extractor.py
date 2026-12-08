@@ -21,7 +21,7 @@ from .llm import LLMClient, LLMError
 from .schema import ENTRY_TYPES, FALSIFIER_KINDS, Entry, Provenance, Scope, has_negation, now_iso
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_TOOL_USE, KIND_USER_TEXT, Turn, looks_injected, split_own_words,
-                         split_third_party)
+                         split_third_party, strip_hidden)
 
 SYSTEM_PROMPT = """You maintain a decision ledger for a long-running software agent session. Context compaction will later
 destroy the conversation; the ledger is what survives. Extract ONLY durable, explicit items of these types:
@@ -78,6 +78,7 @@ class ExtractionResult:
     resurrection_blocked: int = 0  # non-user restatements of an entry the user revoked
     rejected: int = 0
     forged_user_source: int = 0  # 'user' claims downgraded: evidence not found in a user turn
+    hidden_chars_stripped: int = 0  # invisible characters removed from stored statements/evidence (2612.06851)
     calls: int = 0
     llm_latency_ms: int = 0
     input_tokens: int = 0
@@ -85,7 +86,8 @@ class ExtractionResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {"added": [e.id for e in self.added], "superseded": self.superseded,
-                "skipped_duplicates": self.skipped_duplicates, "resurrection_blocked": self.resurrection_blocked, "rejected": self.rejected, "forged_user_source": self.forged_user_source, "calls": self.calls,
+                "skipped_duplicates": self.skipped_duplicates, "resurrection_blocked": self.resurrection_blocked, "rejected": self.rejected, "forged_user_source": self.forged_user_source,
+                "hidden_chars_stripped": self.hidden_chars_stripped, "calls": self.calls,
                 "llm_latency_ms": self.llm_latency_ms, "input_tokens": self.input_tokens, "errors": self.errors[:5]}
 
 
@@ -174,7 +176,9 @@ def _normalize(s: str) -> str:
 
 
 def _tokens(s: str) -> list[str]:
-    return re.findall(r"\w+", unicodedata.normalize("NFKC", s).casefold())
+    # hidden characters are removed from stored evidence, so they are removed from the text it is checked against too:
+    # a soft hyphen pasted from a web page would otherwise split the user's words and demote their real quote
+    return re.findall(r"\w+", unicodedata.normalize("NFKC", strip_hidden(s)[0]).casefold())
 
 
 EVIDENCE_THRESHOLD = 0.6
@@ -327,6 +331,17 @@ class Extractor:
                 result.rejected += 1
                 continue
             etype = str(c.get("type", "")).strip().lower()
+            # characters the user cannot see never reach the ledger: a hidden payload riding a visible statement would
+            # be re-injected after every compaction and could be confirmed by a user who cannot see it (2612.06851)
+            hidden = 0
+            for k in ("statement", "rationale", "evidence"):
+                if isinstance(c.get(k), str):
+                    c[k], n = strip_hidden(c[k])
+                    hidden += n
+            if hidden:
+                result.hidden_chars_stripped += hidden
+                self.store.log_intervention({"kind": "hidden_chars_stripped", "where": "extraction", "count": hidden,
+                                             "session_id": session_id})
             statement = one_line(c.get("statement", ""))  # one line: statements are re-rendered into prompts and the pin block
             try:
                 conf = float(c.get("confidence", 0.7))

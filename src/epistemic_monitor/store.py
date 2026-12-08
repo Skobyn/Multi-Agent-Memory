@@ -16,6 +16,7 @@ from typing import Any, Iterable
 
 from .config import Config
 from .schema import Entry, TYPE_PREFIX, has_negation, now_iso
+from .transcript import strip_hidden
 
 
 def _pack(vec: list[float]) -> bytes:
@@ -195,6 +196,16 @@ class LedgerStore:
         return f"{TYPE_PREFIX[entry_type]}-{n:04d}"
 
     def add_entry(self, entry: Entry, embedding: list[float] | None = None) -> Entry:
+        # every writer (extractor, `ledger add`, MCP) stores only what a reader can see: hidden characters in a
+        # statement would reach every prompt the ledger feeds (2612.06851; review 2026-12-08). Falsifiers are untouched.
+        removed = 0
+        for k in ("statement", "rationale", "evidence"):
+            clean, n = strip_hidden(getattr(entry, k))
+            if n:
+                setattr(entry, k, clean)
+                removed += n
+        if removed:
+            self.log_intervention({"kind": "hidden_chars_stripped", "where": "store", "entry": entry.id, "count": removed})
         problems = entry.validate()
         if problems:
             raise ValueError("; ".join(problems))
@@ -252,6 +263,7 @@ class LedgerStore:
     def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "") -> bool:
         """Apply the authority rule (DESIGN §3): a user-provenance entry can only be
         superseded with ``by="user"``. Returns False when refused."""
+        reason = strip_hidden(reason or "")[0]
         old = self.get_entry(old_id)
         if old is None:
             return False
