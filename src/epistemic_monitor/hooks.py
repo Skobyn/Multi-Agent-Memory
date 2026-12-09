@@ -559,11 +559,14 @@ def user_prompt_restate(payload: dict[str, Any], cfg: Config, store: LedgerStore
         store.log_intervention({"kind": "prompt_restate", "session_id": sid, "skipped": "injected" if looks_injected(prompt) else "supersede"})
         return None
     hard = [e for e in store.active_entries() if is_hard(e) and not e.evidence_unverified]
-    store.set_state(sid, RESTATE_OFFSET, size)
     if not hard:
+        store.set_state(sid, RESTATE_OFFSET, size)
         return None
     # over the cap, entries that share words with the prompt go first; the rest keep the pin block's order
-    hit = {e.id: i for i, (e, _) in enumerate(store.search_keyword(prompt, top_k=len(hard) + 20))}
+    try:
+        hit = {e.id: i for i, (e, _) in enumerate(store.search_keyword(prompt, top_k=len(hard) + 20))}
+    except Exception:  # noqa: BLE001 - ordering only; a failed search must not cost the restatement
+        hit = {}
     ranked = sorted(rank_entries(hard), key=lambda e: hit.get(e.id, len(hit)))
     max_n = int(cfg.get("pinning", "restate_max_entries", 8))
     max_c = int(cfg.get("pinning", "restate_max_chars", 1500))
@@ -581,6 +584,7 @@ def user_prompt_restate(payload: dict[str, Any], cfg: Config, store: LedgerStore
         used += len(line) + 1
     if omitted:
         lines.append(f"Also in force, not shown: {', '.join(omitted)}; run `/ledger list` to see them.")
+    store.set_state(sid, RESTATE_OFFSET, size)   # only once the output is built
     store.log_intervention({"kind": "prompt_restate", "session_id": sid, "shown": shown, "omitted": omitted,
                             "grown_bytes": size - int(base)})
     return hooklib.additional_context("user_prompt_submit", "\n".join(lines))

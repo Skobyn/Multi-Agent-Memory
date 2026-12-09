@@ -279,3 +279,17 @@ def test_forbidden_glob_trips_on_inplace_bash_edit(cfg, store):
                 "python3 -c \"open('src/db/schema.py','w').write('')\""):
         res = pipe.evaluate("Bash", {"command": cmd}, "s1", history=[{"tool": "Write", "mutating": True}])
         assert res.decision == "deny" and e.id in res.conflicts, cmd
+
+
+def test_unparsed_advisor_reply_does_not_clear_held_conflict(cfg, store):
+    # review 2026-12-09: an unparsed reply is turned into "consistent"; it used to clear advisor_last_conflict and allow
+    # the identical retry
+    e = _no_mongo(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"},
+                   {"verdict": "unsure"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist = [{"tool": "Write", "mutating": True}]
+    assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"
+    for _ in range(2):
+        hist.append({"tool": "Edit", "mutating": True, "decision": "deny"})
+        assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"

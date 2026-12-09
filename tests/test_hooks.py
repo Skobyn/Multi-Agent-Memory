@@ -589,3 +589,16 @@ def test_restate_is_fast(cfg, store, tmp_path):
     t0 = time.monotonic()
     assert _restate(cfg, store, tp) is not None
     assert time.monotonic() - t0 < 0.3
+
+
+def test_restate_survives_fts_operator_words(cfg, store, tmp_path):
+    # review 2026-12-09: a bare AND/NOT/NEAR was an FTS5 syntax error, raised after the offset had moved
+    _restate_on(cfg)
+    e = make_entry(store, type="constraint", statement="Ask me before deleting files.")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    _restate(cfg, store, tp)
+    _grow(tp, 5000)
+    out = _restate(cfg, store, tp, "add tests AND update the docs NOT NEAR( *")
+    assert e.id in out["hookSpecificOutput"]["additionalContext"]
+    assert store.search_keyword("add tests AND update the docs") is not None

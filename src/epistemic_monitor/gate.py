@@ -531,7 +531,8 @@ class GatePipeline:
                 for e in to_advise:
                     last_calls[e.id] = step
                 self.store.set_state(session_id, "advisor_last_call", last_calls)
-                if res.advisor and "verdict" in res.advisor:
+                if res.advisor and "verdict" in res.advisor and not res.advisor.get("unparsed"):
+                    # an unparsed reply is not a review: it must not clear a held conflict (review 2026-12-09)
                     reviewed = {e.id for e in to_advise}
                     found = set()
                     if res.advisor["verdict"] in ("conflict", "supersede_proposed"):
@@ -550,6 +551,8 @@ class GatePipeline:
                 # trajectory, and neither can authorize breaking a user rule (2607.29167, 2609.02127). Only a
                 # recorded user supersession can.
                 held = self._held_user_flags(res, by_id, calibrated, min_p) if mode == "flagged" else []
+                if res.advisor.get("unparsed"):
+                    held = sorted(set(held) | (set(res.flagged) & last_conflict))
                 if held:
                     conflicts |= set(held)
                     why = ("advisor reply did not parse" if res.advisor.get("unparsed")

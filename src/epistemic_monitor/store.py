@@ -346,7 +346,8 @@ class LedgerStore:
 
     # ------------------------------------------------------------------ search
     def search_keyword(self, query: str, top_k: int = 5) -> list[tuple[Entry, float]]:
-        q = " OR ".join(t for t in "".join(c if c.isalnum() else " " for c in query).split() if len(t) > 2)
+        # each token quoted: a bare AND, NOT or NEAR is an FTS5 operator and a syntax error (review 2026-12-09)
+        q = " OR ".join(f'"{t}"' for t in "".join(c if c.isalnum() else " " for c in query).split() if len(t) > 2)
         if not q:
             return []
         rows = self._conn.execute(

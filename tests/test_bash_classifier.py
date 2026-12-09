@@ -78,3 +78,20 @@ def test_inplace_non_source_targets_excluded():
     assert classify("sed -i 's/a/b/'").verdict == "writes_source"
     # a git restore to HEAD is the legitimate revert after a deny; it keeps no path
     assert classify("git checkout -- src/db/client.py").paths == []
+
+
+def test_inplace_review_regressions():
+    # review 2026-12-09: a newline ends the sed operands, as ";" does; a redirect ends them too
+    assert classify("sed -i 's/a/b/' /tmp/x\npython3 tools/gen.py").paths == []
+    assert classify("sed -i 's/a/b/' src/app.py\npython3 tools/gen.py --check").paths == ["src/app.py"]
+    assert classify("sed -i 's/a/b/' src/app.py 2>/dev/null").paths == ["src/app.py"]
+    # a write to a non-literal target keeps the hit even when another, literal target is non-source
+    assert classify("python3 -c \"import sys; open('/tmp/log','w'); open(sys.argv[1],'w').write('x')\" src/a.py").verdict == "writes_source"
+    assert classify("node -e \"fs.writeFileSync('/tmp/a','x'); fs.writeFileSync(process.argv[1],'y')\" src/a.js").verdict == "writes_source"
+
+
+def test_inplace_lexing_is_bounded():
+    import time
+    t0 = time.monotonic()
+    classify("sed -i 's/a/b/' x; " * 20000)
+    assert time.monotonic() - t0 < 3
