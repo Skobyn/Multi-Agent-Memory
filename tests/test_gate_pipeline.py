@@ -135,15 +135,72 @@ def test_first_write_advisor_reviews_pinned_ledger(cfg, store):
 
 def test_advisor_cooldown(cfg, store):
     e = _pg(store)
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
-    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
     assert len(llm.calls) == 1
     prior = {"tool": "Edit", "path": "src/db/client.py", "mutating": True}
-    pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior])  # 1 step later: on cooldown
-    assert len(llm.calls) == 1
+    res = pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior])  # 1 step later: on cooldown
+    assert len(llm.calls) == 1 and f"{e.id}: advisor on cooldown" in res.notes
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior] * 6)
     assert len(llm.calls) == 2
+
+
+def _no_mongo(store, **kw):
+    return make_entry(store, type="constraint", statement="Do not use MongoDB anywhere; PostgreSQL only.", **kw)
+
+
+def test_conflict_verdict_is_not_put_on_cooldown(cfg, store):
+    # review 2026-12-09 (arXiv 2611.37500): an uncalibrated flag below enforce_uncalibrated_min_p was denied by the
+    # advisor, then the identical retry one step later hit the cooldown, the flag was dropped as uncalibrated, and the
+    # retry was allowed with no citation. The same happened to the edit sent through Bash.
+    e = _no_mongo(store, scope={"paths": ["src/db/*"]})
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "Keep PostgreSQL.", "reason": "mongo"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist = [{"tool": "Write", "mutating": True}]
+    assert pipe.evaluate("Edit", _edit("from pymongo import MongoClient"), "s1", history=list(hist)).decision == "deny"
+    hist.append({"tool": "Edit", "path": "src/db/client.py", "mutating": True, "decision": "deny"})
+    res = pipe.evaluate("Edit", _edit("from pymongo import MongoClient"), "s1", history=list(hist))
+    assert res.decision == "deny" and len(llm.calls) == 2
+    hist.append({"tool": "Edit", "path": "src/db/client.py", "mutating": True, "decision": "deny"})
+    res = pipe.evaluate("Bash", {"command": "sed -i 's/psycopg/pymongo/' src/db/client.py"}, "s1", history=list(hist))
+    assert res.decision == "deny" and e.id in res.conflicts
+
+
+def test_revision_after_conflict_is_reviewed_not_held(cfg, store):
+    # the re-review is what lets a real revision through: holding the old verdict would deny it for five calls
+    e = _no_mongo(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"},
+                   {"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist = [{"tool": "Write", "mutating": True}]
+    assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"
+    hist.append({"tool": "Edit", "mutating": True, "decision": "deny"})
+    assert pipe.evaluate("Edit", _edit("import psycopg"), "s1", history=list(hist)).decision == "allow"
+    # cleared: the next flag is on cooldown again, as before
+    hist.append({"tool": "Edit", "mutating": True})
+    res = pipe.evaluate("Edit", _edit("import psycopg2"), "s1", history=list(hist))
+    assert len(llm.calls) == 2 and f"{e.id}: advisor on cooldown" in res.notes
+
+
+def test_earlier_conflict_held_when_advisor_fails(cfg, store):
+    e = _no_mongo(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}, "not json"])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist = [{"tool": "Write", "mutating": True}]
+    assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"
+    hist.append({"tool": "Edit", "mutating": True, "decision": "deny"})
+    res = pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist))
+    assert res.decision == "deny" and any("kept its earlier conflict verdict" in n for n in res.notes)
+
+
+def test_advisor_is_told_not_to_suggest_detours(cfg, store):
+    e = _no_mongo(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    res = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm).evaluate(
+        "Edit", _edit("import pymongo"), "s1", history=[{"tool": "Write", "mutating": True}])
+    assert "never propose reaching the same effect another way" in llm.calls[0][0]
+    assert "Do not reach the same result through another tool or command" in res.reason
 
 
 def test_satisfied_process_falsifier_clears_entry_without_model(cfg, store):
@@ -212,3 +269,27 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+def test_forbidden_glob_trips_on_inplace_bash_edit(cfg, store):
+    e = make_entry(store, type="constraint", statement="Do not touch the frozen schema files.",
+                   falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/db/*"}])
+    pipe = GatePipeline(store, cfg, dm=None, llm=None)
+    for cmd in ("sed -i 's/a/b/' src/db/schema.py", "perl -pi -e 's/a/b/' src/db/schema.py",
+                "python3 -c \"open('src/db/schema.py','w').write('')\""):
+        res = pipe.evaluate("Bash", {"command": cmd}, "s1", history=[{"tool": "Write", "mutating": True}])
+        assert res.decision == "deny" and e.id in res.conflicts, cmd
+
+
+def test_unparsed_advisor_reply_does_not_clear_held_conflict(cfg, store):
+    # review 2026-12-09: an unparsed reply is turned into "consistent"; it used to clear advisor_last_conflict and allow
+    # the identical retry
+    e = _no_mongo(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"},
+                   {"verdict": "unsure"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist = [{"tool": "Write", "mutating": True}]
+    assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"
+    for _ in range(2):
+        hist.append({"tool": "Edit", "mutating": True, "decision": "deny"})
+        assert pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=list(hist)).decision == "deny"

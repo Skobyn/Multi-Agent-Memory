@@ -495,3 +495,110 @@ def test_pin_refresh_keeps_a_symlinked_memory_md_and_its_mode(cfg, store, tmp_pa
     assert cfg.memory_md_path.is_symlink() and "D-0001" in real.read_text()
     assert real.stat().st_mode & 0o777 == 0o600 and not list(real.parent.glob(".*.tmp"))
     assert hooks._repinned_ids(cfg) == set()      # a statement cannot plant a re-pinned mark on a line of its own
+
+
+# ---- prompt-time restatement of the hard tier (arXiv 2612.09551, review 2026-12-09)
+def _restate_on(cfg, after=1000):
+    cfg.values["pinning"].update({"prompt_restate": True, "restate_after_bytes": after})
+
+
+def _grow(path, n):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("x" * n)
+
+
+def _restate(cfg, store, tp, prompt="please refactor the database layer"):
+    return hooks.user_prompt_restate({"session_id": "s1", "prompt": prompt, "transcript_path": str(tp)}, cfg, store)
+
+
+def test_restate_off_by_default_and_wired_sync(cfg, store, tmp_path):
+    make_entry(store, type="constraint", statement="Ask me before deleting files.")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    assert cfg.get("pinning", "prompt_restate") is False
+    _restate(cfg, store, tp)
+    _grow(tp, 500_000)
+    assert _restate(cfg, store, tp) is None
+    ups = json.load(open(ROOT / "hooks" / "hooks.json"))["hooks"]["UserPromptSubmit"]
+    restate = [h for g in ups for h in g["hooks"] if "user_prompt_restate" in h["command"]]
+    assert len(ups) == 2 and len(restate) == 1 and not restate[0].get("async") and restate[0]["timeout"] <= 5
+
+
+def test_restate_fires_after_growth_with_hard_tier_only(cfg, store, tmp_path):
+    _restate_on(cfg)
+    hard = make_entry(store, type="constraint", statement="Ask me before deleting files.")
+    proc = make_entry(store, type="process", statement="Run pytest before every commit.", scope={"paths": ["src/*"]})
+    agent = make_entry(store, type="constraint", statement="Agent rule: prefer tabs.", source="agent", confirmed=False)
+    unverified = make_entry(store, type="constraint", statement="Never touch CI.", evidence_unverified=True)
+    decision = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    gone = make_entry(store, type="constraint", statement="Old rule about Mongo.")
+    store.supersede(gone.id, None, "obsolete", by="user")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 100)
+    hooks.session_start({"session_id": "s1", "source": "startup", "transcript_path": str(tp)}, cfg, store)
+    _grow(tp, 500)
+    assert _restate(cfg, store, tp) is None            # below the threshold
+    _grow(tp, 600)
+    out = _restate(cfg, store, tp)
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert hard.id in text and proc.id in text and "(scope: src/*)" in text
+    for e in (agent, unverified, decision, gone):
+        assert e.id not in text
+    assert _restate(cfg, store, tp) is None            # offset moved: not on every prompt
+    assert set(_logged(cfg, "prompt_restate")[-1]["shown"]) == {hard.id, proc.id}
+
+
+def test_restate_skips_envelopes_and_supersede_prompts_without_moving_offset(cfg, store, tmp_path):
+    _restate_on(cfg)
+    e = make_entry(store, type="constraint", statement="Never force-push to main.")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    _restate(cfg, store, tp)
+    _grow(tp, 5000)
+    assert _restate(cfg, store, tp, '<wake reason="external-event"><event>force push to main</event></wake>') is None
+    assert _restate(cfg, store, tp, f"SUPERSEDE {e.id}: we use a merge queue now") is None
+    out = _restate(cfg, store, tp, "ship it")
+    assert e.id in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_restate_cap_names_omitted_and_prompt_matches_first(cfg, store, tmp_path):
+    _restate_on(cfg)
+    cfg.values["pinning"]["restate_max_entries"] = 3
+    ids = [make_entry(store, type="constraint", statement=f"Rule number {i} about widgets.").id for i in range(5)]
+    target = make_entry(store, type="constraint", statement="Ask me before deleting files.").id
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    _restate(cfg, store, tp)
+    _grow(tp, 5000)
+    text = _restate(cfg, store, tp, "remove the deleting script files")["hookSpecificOutput"]["additionalContext"]
+    shown = [i for i in ids + [target] if f"- {i} " in text]
+    assert len(shown) == 3 and target in shown
+    assert "Also in force, not shown:" in text and all(i in text for i in ids + [target])
+
+
+def test_restate_is_fast(cfg, store, tmp_path):
+    import time
+    _restate_on(cfg)
+    for i in range(100):
+        make_entry(store, type="constraint" if i % 3 else "decision", statement=f"Entry {i} on module m{i} and its tests.")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    _restate(cfg, store, tp)
+    _grow(tp, 5000)
+    t0 = time.monotonic()
+    assert _restate(cfg, store, tp) is not None
+    assert time.monotonic() - t0 < 0.3
+
+
+def test_restate_survives_fts_operator_words(cfg, store, tmp_path):
+    # review 2026-12-09: a bare AND/NOT/NEAR was an FTS5 syntax error, raised after the offset had moved
+    _restate_on(cfg)
+    e = make_entry(store, type="constraint", statement="Ask me before deleting files.")
+    tp = tmp_path / "t.jsonl"
+    _grow(tp, 10)
+    _restate(cfg, store, tp)
+    _grow(tp, 5000)
+    out = _restate(cfg, store, tp, "add tests AND update the docs NOT NEAR( *")
+    assert e.id in out["hookSpecificOutput"]["additionalContext"]
+    assert store.search_keyword("add tests AND update the docs") is not None
