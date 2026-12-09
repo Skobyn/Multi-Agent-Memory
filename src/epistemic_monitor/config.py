@@ -72,7 +72,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     },
     # Premise drift (MemTrace-style validity check): off by default; agent/summary premises only.
     "drift": {"enabled": False, "time_budget_s": 0.2, "max_paths": 10},
-    "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": True},
+    "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": True,
+                # restate the hard tier beside a prompt once the transcript grew this far past it (2612.09551); off
+                # until a long-session DecisionDrift arm shows it beats the pin arm
+                "prompt_restate": False, "restate_after_bytes": 200000, "restate_max_entries": 8, "restate_max_chars": 1500},
     "audit": {
         "entailment_check": True, "entailment_threshold": 0.5, "entailment_time_budget_s": 10,
         "behavior_watch": True, "behavior_watch_batches": 3, "behavior_watch_threshold": 0.6,

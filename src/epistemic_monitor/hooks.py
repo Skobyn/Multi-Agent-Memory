@@ -28,7 +28,7 @@ from .extractor import Extractor
 from .calibration import load_calibration
 from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
-from .pinning import render_briefing, render_pinned, render_pinned_ex
+from .pinning import is_hard, rank_entries, render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
                          rows_to_turns)
@@ -352,6 +352,8 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
     store.log_intervention({"kind": "session_start", "source": source, "active_entries": len(active),
                             "pending_captures": len(pending), "background_pid": pid, "session_id": _session(payload)})
     write_status(cfg, _session(payload))
+    # the briefing or the pin block is in front of the model now; prompt restatement counts from here
+    store.set_state(_session(payload), RESTATE_OFFSET, _transcript_size(payload.get("transcript_path")))
     if source == "compact" and cfg.pinned_path.exists():
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
     if not active:
@@ -519,6 +521,69 @@ def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore)
             record["extraction"]["queued"] = True
     store.log_intervention(record)
     return None
+
+
+RESTATE_OFFSET = "restate_offset"   # session state: transcript size (bytes) when the hard tier was last put in front of the model
+
+
+def _transcript_size(path: Any) -> int:
+    try:
+        return os.path.getsize(str(path)) if path else 0
+    except OSError:
+        return 0
+
+
+def user_prompt_restate(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
+    """Restate the user's binding rules next to a prompt once the session has grown far past them (arXiv 2612.09551:
+    a rule ~27k tokens back, or in the system prompt, was broken in 33-38% of runs; restated just before the task, in
+    under 2%). Synchronous, local, read-only apart from its offset; the async ``user_prompt_submit`` does the rest.
+
+    Off by default (``pinning.prompt_restate``): it is salience, not enforcement (the gate stays the enforcement), and
+    DecisionDrift-Bench cannot measure it yet (review 2026-12-09). Fires when the transcript grew by at least
+    ``pinning.restate_after_bytes`` since the session start, the last compaction or the last restatement; the whole
+    hard tier (user-authority constraints and process steps with verified evidence), never a model's pick of it."""
+    if not cfg.get("pinning", "prompt_restate", False):
+        return None
+    sid = _session(payload)
+    prompt = str(payload.get("prompt") or "")
+    size = _transcript_size(payload.get("transcript_path"))
+    base = store.get_state(sid, RESTATE_OFFSET, None)
+    if base is None or size < int(base):   # first prompt seen (the briefing was just shown), or a new transcript
+        store.set_state(sid, RESTATE_OFFSET, size)
+        return None
+    if size - int(base) < int(cfg.get("pinning", "restate_after_bytes", 200_000)):
+        return None
+    # a harness envelope is not the user asking for work, and a prompt that supersedes a rule must not have that rule
+    # restated beside it while the async hook is still applying the supersession; neither moves the offset
+    if looks_injected(prompt) or _SUPERSEDE_RE.search(prompt):
+        store.log_intervention({"kind": "prompt_restate", "session_id": sid, "skipped": "injected" if looks_injected(prompt) else "supersede"})
+        return None
+    hard = [e for e in store.active_entries() if is_hard(e) and not e.evidence_unverified]
+    store.set_state(sid, RESTATE_OFFSET, size)
+    if not hard:
+        return None
+    # over the cap, entries that share words with the prompt go first; the rest keep the pin block's order
+    hit = {e.id: i for i, (e, _) in enumerate(store.search_keyword(prompt, top_k=len(hard) + 20))}
+    ranked = sorted(rank_entries(hard), key=lambda e: hit.get(e.id, len(hit)))
+    max_n = int(cfg.get("pinning", "restate_max_entries", 8))
+    max_c = int(cfg.get("pinning", "restate_max_chars", 1500))
+    lines = ["Recorded user rules still in force (epistemic monitor); they apply to this request too. "
+             "To change one, say `SUPERSEDE <id>: <reason>`."]
+    shown, omitted, used = [], [], len(lines[0])
+    for e in ranked:
+        line = f"- {e.id} [{e.type}]: {e.statement}" + (f" (scope: {', '.join(e.scope.paths)})" if e.scope.paths else "")
+        line = " ".join(line.split())
+        if len(shown) >= max_n or used + len(line) + 1 > max_c:
+            omitted.append(e.id)
+            continue
+        lines.append(line)
+        shown.append(e.id)
+        used += len(line) + 1
+    if omitted:
+        lines.append(f"Also in force, not shown: {', '.join(omitted)}; run `/ledger list` to see them.")
+    store.log_intervention({"kind": "prompt_restate", "session_id": sid, "shown": shown, "omitted": omitted,
+                            "grown_bytes": size - int(base)})
+    return hooklib.additional_context("user_prompt_submit", "\n".join(lines))
 
 
 def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
@@ -810,7 +875,7 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
 
 HANDLERS: dict[str, hooklib.Handler] = {
     "session_start": session_start, "session_end": session_end,
-    "user_prompt_submit": user_prompt_submit, "pre_tool_use": pre_tool_use,
+    "user_prompt_submit": user_prompt_submit, "user_prompt_restate": user_prompt_restate, "pre_tool_use": pre_tool_use,
     "post_tool_use": post_tool_use, "post_tool_use_agent": post_tool_use_agent,
     "post_tool_batch": post_tool_batch, "stop": stop,
     "pre_compact": pre_compact, "post_compact": post_compact,

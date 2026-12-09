@@ -648,7 +648,8 @@ environment of the Claude Code process: `TYPESAFE_API_KEY`, `ANTHROPIC_API_KEY`,
     "cooldown_steps": 5, "max_consecutive_denies": 5,
     "authorization_shaped_to_advisor": true
   },
-  "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": true},
+  "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": true,
+              "prompt_restate": false, "restate_after_bytes": 200000, "restate_max_entries": 8, "restate_max_chars": 1500},
   "audit": {"behavior_watch_batches": 3, "entailment_check": true},
   "extraction": {"incremental": true, "dedup_cosine": 0.92},
   "logging": {"shadow_mode": true}
@@ -876,3 +877,19 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-09): detours after a deny, restating rules beside a prompt
+
+From `docs/RESEARCH-2026-12-09.md` (2611.37500, 2612.09551). `bash_classifier` reports the target files of
+`sed -i`, `perl -pi`/`-pie`, python `open(P, 'w'|'a')` and node `writeFileSync(P`, so path-scoped entries and
+`path_glob_forbidden` falsifiers see these commands; a hit whose targets are all non-source is dropped, as for a
+redirect. `git checkout -- P` keeps no path (the legitimate revert). In the gate, an entry the advisor's latest
+review found in conflict (session state `advisor_last_conflict`) is not put on cooldown: it is reviewed again on the
+next flagged call, and if that review fails, the earlier conflict stands. The advisor's `next_step` may not propose
+another route to the same effect, and the deny text says another tool is checked against the same entries.
+`user_prompt_restate` is a second, synchronous UserPromptSubmit hook (timeout 3 s, no model, no network), off by
+default (`pinning.prompt_restate`). When the transcript has grown `restate_after_bytes` since SessionStart, the
+last compaction or the last restatement, it adds the hard tier (user-authority constraints and process steps with
+verified evidence) beside the prompt, at most 8 entries and 1500 chars, naming the rest. Harness envelopes and
+prompts with a SUPERSEDE line are skipped and do not move the offset. Turn it on by default only after a long-session
+DecisionDrift arm beats the pin arm.
