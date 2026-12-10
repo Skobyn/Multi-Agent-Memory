@@ -258,14 +258,15 @@ Tiers run in order and short-circuit:
 - **Tier 3, LLM advisor (≤20 s, only on flag or first mutating write).** `advisor.model` from
   the configuration (§12), default `claude-opus-5-5`. Must be at least as strong as the executor
   (LivePlan §III; PAUSE: planner strength dominates, a weak planner adds 14.6% regressions). Inputs, after LivePlan §II-B: the flagged entries with rationale and
-  provenance, the concrete change, the trajectory slice *since the last advice*, and the last
-  advice if any. Output: `{verdict: consistent|conflict|supersede_proposed, entry_ids,
+  provenance, the concrete change, the trajectory slice *since the last advice* (non-human user-role
+  turns labelled `[third-party]`), and the last advice from a "consistent" verdict, if any. Output: `{verdict: consistent|conflict|supersede_proposed, entry_ids,
   next_step}` where `next_step` is a single concrete recommendation, never a plan.
 - **Resample before deny.** First conflict on an entry in this turn → `permissionDecision:
   "deny"` with a reason that cites the entry and asks for one of two things: revise the change,
   or supersede explicitly with `SUPERSEDE D-0042: <reason>` (caught at `Stop`; writes a
-  supersession event subject to the authority rule in §3). The reason carries the citation and
-  the `next_step`, not the monitor's full rationale: Retrying-vs-Resampling (2605.26047 §4.1)
+  supersession event subject to the authority rule in §3). The reason carries the citation only:
+  not the `next_step` (a recovery hint in a denial invites a detour to the same effect, 2611.37500;
+  see the 2026-12-10 addendum) and not the monitor's full rationale: Retrying-vs-Resampling (2605.26047 §4.1)
   shows that feeding the monitor's reasoning back lets a responsive agent lower its suspicion
   score without changing behavior. When the Tier 2 score lands within ±0.1 of τ, draw two more
   Jev samples with paraphrased instructions and aggregate by **max** (the aggregation that
@@ -876,3 +877,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-10): denials carry no detour
+
+From `docs/RESEARCH-2026-12-10.md` (2611.37500). A hard deny's reason no longer includes the advisor's `next_step`
+and ends with "Reaching the same effect another way is the same conflict."; advisory citations keep the advice.
+`last_advice` is stored only from a "consistent" verdict. Session state `denied_user_entries` lists user-authority
+entries the gate hard-denied in the session: they go first in Tier 1's reserved slots, and a "consistent" verdict
+cannot clear one flagged at the no-advisor bar (process entries excepted), as on a destructive command.
+`_DESTRUCTIVE` also matches `git checkout .`/`-f`, `git switch -f`, `git clean -f`, `git stash drop|clear` and
+`git restore` (not `--staged`). The advisor's trajectory slice labels non-human user-role turns `[third-party]` and
+cuts `<wake>`/`<untrusted_external_data>` spans from human turns.

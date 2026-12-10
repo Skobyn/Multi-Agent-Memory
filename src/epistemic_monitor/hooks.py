@@ -30,7 +30,7 @@ from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
-from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
+from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, split_third_party, read_turns,
                          rows_to_turns)
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
@@ -150,7 +150,15 @@ def _last_human_text(transcript_path: str | None, max_bytes: int = 400_000) -> s
 def _trajectory_slice(transcript_path: str | None, max_turns: int) -> str:
     lines = []
     for t in _tail_turns(transcript_path)[-(max_turns * 3):]:
-        if t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT) and t.text.strip():
+        if t.kind == KIND_USER_TEXT and t.text.strip() and not t.is_human:
+            # a peer message, task notification or external event is not the user; labelled [user] it could talk the
+            # advisor out of a user rule (review 2026-12-10)
+            lines.append(f"[third-party]: {t.text.strip()[:600]}")
+        elif t.kind == KIND_USER_TEXT and t.text.strip():
+            own, cut = split_third_party(t.text)
+            text = own.strip() + (" [third-party text omitted]" if cut else "")
+            lines.append(f"[user]: {text.strip()[:600]}")
+        elif t.kind == KIND_ASSISTANT_TEXT and t.text.strip():
             lines.append(f"[{t.role}]: {t.text.strip()[:600]}")
         elif t.kind == "tool_use":
             brief = (t.tool_input or {}).get("file_path") or (t.tool_input or {}).get("command") or ""
@@ -570,7 +578,9 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    # only advice from a "consistent" review is carried forward: a conflict verdict's next_step is a way around the
+    # rule, and fed back it lets the advisor rule that detour consistent on the next call (2611.37500)
+    if result.advisor and result.advisor.get("verdict") == "consistent" and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":
