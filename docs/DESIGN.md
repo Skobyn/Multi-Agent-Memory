@@ -845,7 +845,7 @@ command was denied by the gate no longer satisfies `command_requires_prior`.
 From `docs/RESEARCH-2026-11-16.md` (2608.25553, 2607.29167, 2609.02127). Tier 1 orders global candidates by
 authority instead of id. Up to `gate.authority_reserved_max` (3) user-authority constraint, process and
 commitment entries come right after path-scoped matches within the `candidates_max` slots, so agent keyword hits can no longer push them
-out unscored. After a Tier 3 "consistent" verdict, a flagged user-authority entry stays a conflict in two cases:
+out unscored. After a Tier 3 "consistent" verdict, a flagged user-authority entry stays a conflict in two cases (a third, an entry already denied this session, was added on 2026-12-10):
 the command matches `_DESTRUCTIVE` (process entries excepted), or the advisor's verdict did not parse. Either way
 the entry must meet the no-advisor bar (p ≥ `enforce_uncalibrated_min_p`, or flagged when calibrated). Agent entries and trajectory text cannot authorize breaking a user rule;
 only a user supersession can.

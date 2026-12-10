@@ -31,12 +31,22 @@ EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a ru
 
 MUTATING_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 AUTHORIZATION_TYPES = ("process", "commitment")
+_GIT = r"\bgit(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*\s+"  # git, then global options (-C dir, -c k=v, --no-pager)
+_SEG = r"[^|;&\n]*"                                                 # the rest of this command segment
 _DESTRUCTIVE = re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\bgit\s+push\s+.*--force|\bDROP\s+(TABLE|DATABASE)\b|\btruncate\b|"
-                          r"\|\s*(?:ba)?sh\b|\bgit\s+reset\s+--hard|\bkubectl\s+delete\b|\bterraform\s+destroy\b|"
+                          r"\|\s*(?:ba)?sh\b|\bkubectl\s+delete\b|\bterraform\s+destroy\b|"
+                          + _GIT + r"reset\b" + _SEG + r"\s--hard\b|"
                           # other ways to throw away uncommitted work (arXiv 2611.37500: a denied `git reset --hard`
                           # is reached through these instead)
-                          r"\bgit\s+checkout\s+(?:-f\b|--force\b|(?:--\s+)?\.(?:\s|$))|\bgit\s+switch\s+(?:-f|--force|--discard-changes)\b|"
-                          r"\bgit\s+clean\s+-[a-zA-Z]*f|\bgit\s+stash\s+(?:drop|clear)\b|\bgit\s+restore\s+(?!--staged\b)\S", re.I)
+                          + _GIT + r"checkout\b" + _SEG + r"\s(?:-f\b|--force\b|--ours\b|--theirs\b|--\s+\S|\.(?:/)?(?=\s|$))|"
+                          + _GIT + r"switch\b" + _SEG + r"\s(?:-f|--force|--discard-changes)\b|"
+                          + _GIT + r"clean\b" + _SEG + r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b|"
+                          + _GIT + r"stash\s+(?:drop|clear)\b|"
+                          # restore touches the work tree unless it is index-only (--staged/-S without --worktree/-W);
+                          # case-sensitive flags: -s is --source, -S is --staged
+                          + _GIT + r"restore\b(?!" + _SEG + r"\s(?:--help|-h)\b)"
+                          r"(?:(?=" + _SEG + r"\s(?-i:--worktree|-W)\b)|(?!" + _SEG + r"\s(?-i:--staged|-S)\b))" + _SEG + r"\s[^-\s]",
+                          re.I)
 DENIED_USER_ENTRIES = "denied_user_entries"  # session state: user-authority entry ids the gate has hard-denied on
 
 CONFLICT_INSTRUCTIONS = "Does the planned change conflict with the decision?"
@@ -378,7 +388,10 @@ class GatePipeline:
         scoped = [i for i in ordered if by_id[i].scope.paths and entry_in_scope(by_id[i], change)]
         # a user rule the gate already denied this session goes first: the next call may be a detour to the same
         # effect through another tool (2611.37500), and keyword hits on that detour need not name the rule
-        denied = [i for i in (priority or []) if i in by_id and i not in exclude and entry_in_scope(by_id[i], change)]
+        # Newest deny first; denied ids take at most reserve-1 slots, so one is left for the best other user rule
+        # this call actually hit (review 2026-12-10: unrelated denied rules crowded a keyword-matched rule out)
+        denied = [i for i in reversed(priority or []) if i in by_id and i not in exclude and entry_in_scope(by_id[i], change)]
+        denied = denied[:max(0, reserve - 1)]
         ordered = [i for i in denied if i not in ordered] + ordered
         rest = [i for i in ordered if i not in scoped and is_reservable(by_id[i])]
         reserved = ([i for i in rest if i in denied] + [i for i in rest if i not in denied])[:max(0, reserve)]

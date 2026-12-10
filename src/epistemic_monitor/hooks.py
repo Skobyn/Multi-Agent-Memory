@@ -580,8 +580,13 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
     # only advice from a "consistent" review is carried forward: a conflict verdict's next_step is a way around the
     # rule, and fed back it lets the advisor rule that detour consistent on the next call (2611.37500)
-    if result.advisor and result.advisor.get("verdict") == "consistent" and result.advisor.get("next_step"):
+    # The gate can overrule a "consistent" verdict (a held user rule), so the call's decision counts too; a deny or an
+    # advisory clears the stored advice rather than leaving an older "proceed" in place (review 2026-12-10).
+    if result.decision == "allow" and result.advisor and result.advisor.get("verdict") == "consistent" \
+            and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
+    elif result.decision in ("deny", "advisory") and result.advisor:
+        store.set_state(sid, "last_advice", "")
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
