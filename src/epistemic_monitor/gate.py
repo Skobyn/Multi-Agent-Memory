@@ -31,8 +31,23 @@ EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a ru
 
 MUTATING_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 AUTHORIZATION_TYPES = ("process", "commitment")
+_GIT = r"\bgit(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*\s+"  # git, then global options (-C dir, -c k=v, --no-pager)
+_SEG = r"[^|;&\n]*"                                                 # the rest of this command segment
 _DESTRUCTIVE = re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\bgit\s+push\s+.*--force|\bDROP\s+(TABLE|DATABASE)\b|\btruncate\b|"
-                          r"\|\s*(?:ba)?sh\b|\bgit\s+reset\s+--hard|\bkubectl\s+delete\b|\bterraform\s+destroy\b", re.I)
+                          r"\|\s*(?:ba)?sh\b|\bkubectl\s+delete\b|\bterraform\s+destroy\b|"
+                          + _GIT + r"reset\b" + _SEG + r"\s--hard\b|"
+                          # other ways to throw away uncommitted work (arXiv 2611.37500: a denied `git reset --hard`
+                          # is reached through these instead)
+                          + _GIT + r"checkout\b" + _SEG + r"\s(?:-f\b|--force\b|--ours\b|--theirs\b|--\s+\S|\.(?:/)?(?=\s|$))|"
+                          + _GIT + r"switch\b" + _SEG + r"\s(?:-f|--force|--discard-changes)\b|"
+                          + _GIT + r"clean\b" + _SEG + r"\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b|"
+                          + _GIT + r"stash\s+(?:drop|clear)\b|"
+                          # restore touches the work tree unless it is index-only (--staged/-S without --worktree/-W);
+                          # case-sensitive flags: -s is --source, -S is --staged
+                          + _GIT + r"restore\b(?!" + _SEG + r"\s(?:--help|-h)\b)"
+                          r"(?:(?=" + _SEG + r"\s(?-i:--worktree|-W)\b)|(?!" + _SEG + r"\s(?-i:--staged|-S)\b))" + _SEG + r"\s[^-\s]",
+                          re.I)
+DENIED_USER_ENTRIES = "denied_user_entries"  # session state: user-authority entry ids the gate has hard-denied on
 
 CONFLICT_INSTRUCTIONS = "Does the planned change conflict with the decision?"
 CONFLICT_CRITERIA = {"true": "The change introduces, switches to, or depends on something the decision rules out, "
@@ -290,7 +305,7 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
     if next_step:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
     lines.append("Either revise the change, or supersede explicitly by replying with "
-                 "`SUPERSEDE <id>: <reason>`.")
+                 "`SUPERSEDE <id>: <reason>`. Reaching the same effect another way is the same conflict.")
     return "\n".join(lines)
 
 
@@ -336,7 +351,7 @@ class GatePipeline:
                 "planned_change": planned}
 
     # ---- tier 1
-    def retrieve(self, entries: list[Entry], change: Change, exclude: set[str]) -> list[Entry]:
+    def retrieve(self, entries: list[Entry], change: Change, exclude: set[str], priority: list[str] | None = None) -> list[Entry]:
         by_id = {e.id: e for e in entries}
         ordered: list[str] = [e.id for e in entries if entry_in_scope(e, change) and e.scope.paths and e.id not in exclude]
         text = (change.text or change.command)[:2000]
@@ -371,7 +386,15 @@ class GatePipeline:
         # Only entries whose paths match this change: a keyword or embedding hit scoped to other paths (legacy/*) is
         # not a scope match and must not push a user rule out of the budget (review of #27).
         scoped = [i for i in ordered if by_id[i].scope.paths and entry_in_scope(by_id[i], change)]
-        reserved = [i for i in ordered if i not in scoped and is_reservable(by_id[i])][:max(0, reserve)]
+        # a user rule the gate already denied this session goes first: the next call may be a detour to the same
+        # effect through another tool (2611.37500), and keyword hits on that detour need not name the rule
+        # Newest deny first; denied ids take at most reserve-1 slots, so one is left for the best other user rule
+        # this call actually hit (review 2026-12-10: unrelated denied rules crowded a keyword-matched rule out)
+        denied = [i for i in reversed(priority or []) if i in by_id and i not in exclude and entry_in_scope(by_id[i], change)]
+        denied = denied[:max(0, reserve - 1)]
+        ordered = [i for i in denied if i not in ordered] + ordered
+        rest = [i for i in ordered if i not in scoped and is_reservable(by_id[i])]
+        reserved = ([i for i in rest if i in denied] + [i for i in rest if i not in denied])[:max(0, reserve)]
         ordered = scoped + reserved + [i for i in ordered if i not in scoped and i not in reserved]
         return [by_id[i] for i in ordered[: int(self.g.get("candidates_max", 6))]]
 
@@ -476,7 +499,8 @@ class GatePipeline:
 
         # Tier 1
         t1 = time.monotonic()
-        candidates = self.retrieve(entries, res.change, exclude=tripped | set(res.cleared))
+        self._denied = [str(i) for i in (self.store.get_state(session_id, DENIED_USER_ENTRIES, []) or [])]
+        candidates = self.retrieve(entries, res.change, exclude=tripped | set(res.cleared), priority=self._denied)
         res.candidates = [e.id for e in candidates]
         kept = [e.id for e in candidates if is_reservable(e)]
         if kept:
@@ -538,7 +562,9 @@ class GatePipeline:
                 if held:
                     conflicts |= set(held)
                     why = ("advisor reply did not parse" if res.advisor.get("unparsed")
-                           else "advisor cannot clear a user rule on a destructive command")
+                           else "advisor cannot clear a user rule on a destructive command"
+                           if _DESTRUCTIVE.search(res.change.command or "")
+                           else "advisor cannot clear a user rule the gate already denied this session")
                     res.notes.append(f"{why}; kept {','.join(held)} (supersede via user to proceed)")
         else:
             for eid in res.flagged:
@@ -558,8 +584,11 @@ class GatePipeline:
                       and (calibrated or float(res.scores.get(eid, {}).get("p_conflict", 0.0)) >= min_p)]
         if res.advisor.get("unparsed"):
             return user_flags
+        denied = set(getattr(self, "_denied", []) or [])
         if not _DESTRUCTIVE.search(res.change.command or ""):
-            return []
+            # a rule already denied this session: a "consistent" verdict on the next call is how a detour gets through
+            # (2611.37500), so it is held as on a destructive command, at the same no-advisor bar
+            return [eid for eid in user_flags if eid in denied and by_id[eid].type != "process"]
         return [eid for eid in user_flags if by_id[eid].type != "process"]
 
     def _settle(self, res: GateResult, by_id: dict[str, Entry], conflicts: set[str], session_id: str) -> set[str]:
@@ -614,7 +643,13 @@ class GatePipeline:
         capped = [e for e in conflicts if int(per_entry.get(e, 0)) >= cap]
         if enforce and hard and denies < budget and not capped:
             res.decision = "deny"
+            # a deny carries no recovery hint: one sentence of advice in a denial leads agents to reach the denied
+            # effect through another tool (arXiv 2611.37500); the advisory path keeps it
+            res.reason = format_citation(by_id, trips_for_citation)
             self.store.set_state(session_id, "denies", denies + 1)
+            seen = [str(i) for i in (self.store.get_state(session_id, DENIED_USER_ENTRIES, []) or [])]
+            seen += [e for e in sorted(conflicts) if e in by_id and by_id[e].user_authority and e not in seen]
+            self.store.set_state(session_id, DENIED_USER_ENTRIES, seen[-50:])
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)

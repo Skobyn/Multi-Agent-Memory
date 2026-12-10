@@ -75,7 +75,7 @@ def test_authorization_shaped_goes_to_advisor_regardless_of_score(cfg, store):
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.2), llm=llm)
     res = pipe.evaluate("Bash", {"command": "git commit -am 'wip'"}, "s1")
     assert res.flagged == [] and res.tier_reached == 3
-    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" in res.reason
+    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" not in res.reason
 
 
 def test_command_requires_prior_falsifier(cfg, store):
