@@ -876,3 +876,21 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-11): no detour hints, in-place editors name their files
+
+From `docs/RESEARCH-2026-12-11.md` (2611.37500).
+
+**Deny text.** The advisor's `next_step` must move toward compliance: revise the change, run the required step, or
+ask the user. It never names another route to the effect the entry rules out. The deny text states that reaching
+the same effect by another tool, command or script is the same conflict.
+
+**Detour window.** After a deny on a user-authority entry, that entry is reviewed by the advisor for the next
+`gate.detour_window` (3) gated calls despite cooldown, when it is flagged or authorization-shaped, and the payload
+names it in `denied_on_recent_call`.
+
+**Gate steps.** History records carry a monotonic `n` (`gate_step`), so cooldowns keep expiring after the history
+cap.
+
+**Bash classifier.** The classifier reports the file operands of `sed -i`, `perl -i`, `git checkout -- <paths>` and
+`git restore <paths>`, so path scopes and `path_glob_forbidden` falsifiers apply to them.
