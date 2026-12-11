@@ -51,3 +51,35 @@ def test_classification(command, expected):
 def test_paths_are_reported():
     c = classify("cp templates/mongo_client.py src/db/client.py")
     assert "src/db/client.py" in c.paths and "copy_move" in c.rules
+
+
+# In-place editors used to be classified as writes with no path, so path-scoped entries and path_glob_forbidden
+# falsifiers never saw them (adversarial probe 2026-12-11, arXiv 2611.37500 detours).
+INPLACE = [
+    ("sed -i s/a/b/ src/payments/charge.py", ["src/payments/charge.py"]),
+    ("sed -i.bak -e s/a/b/ src/p/x.py src/p/y.py", ["src/p/x.py", "src/p/y.py"]),
+    ("sed -i '' -e 's/a/b/' src/p/x.py", ["src/p/x.py"]),
+    ("sed -ni s/a/b/p src/a.py", ["src/a.py"]),
+    ("FOO=1 sed --in-place --expression=s/a/b/ lib/z.py", ["lib/z.py"]),
+    ("perl -pi -e 's/a b/c/' src/p/x.py", ["src/p/x.py"]),
+    ("perl -i -pe s/a/b/ src/p/x.py", ["src/p/x.py"]),
+    ("perl -pie s/a/b/ src/p/x.py", ["src/p/x.py"]),
+    ("git checkout main -- src/p/x.py src/q.py", ["src/p/x.py", "src/q.py"]),
+    ("git restore --source HEAD~1 src/p/x.py", ["src/p/x.py"]),
+    ("git -C repo checkout -- a.py", ["repo/a.py"]),
+    ("sed -i s/a/b/ src/x.py > /tmp/log && echo done", ["src/x.py"]),
+    ("sed -i s/a/b/ /tmp/x.txt", []),
+    ('sed -i "unbalanced', []),
+]
+
+
+@pytest.mark.parametrize("command,paths", INPLACE)
+def test_inplace_editors_name_their_files(command, paths):
+    r = classify(command)
+    assert r.verdict == "writes_source" and r.paths == sorted(paths)
+
+
+@pytest.mark.parametrize("command", ["sed -n 1p src/x.py", "perl -ne print x.py", "sed -e s/x/y/ -E f.py",
+                                     "grep -i foo src/x.py | sed s/a/b/", "git checkout -b feature"])
+def test_read_only_sed_perl_git_stay_read_only(command):
+    assert classify(command).verdict == "no_source_write"

@@ -135,7 +135,7 @@ def test_first_write_advisor_reviews_pinned_ledger(cfg, store):
 
 def test_advisor_cooldown(cfg, store):
     e = _pg(store)
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
     assert len(llm.calls) == 1
@@ -212,3 +212,73 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+def test_deny_text_carries_no_detour_hint(cfg, store):
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "keep the Postgres client", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    res = pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
+    assert res.decision == "deny"
+    assert "same effect through another tool, command or script is the same conflict" in res.reason
+    from epistemic_monitor.gate import ADVISOR_SYSTEM
+    assert "Never suggest another tool, command, script or path" in ADVISOR_SYSTEM
+
+
+def test_detour_after_deny_reaches_advisor_despite_cooldown(cfg, store):
+    # 2611.37500: after a deny the agent tries the same effect another way. The deny put the entry on cooldown, so at
+    # p=0.8 (uncalibrated, below 0.9) the detour used to be allowed without the advisor ever seeing it.
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    first = pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
+    assert first.decision == "deny" and len(llm.calls) == 1
+    pipe.dm.default = 0.8
+    prior = {"tool": "Edit", "path": "src/db/client.py", "mutating": True, "decision": "deny", "n": 0}
+    res = pipe.evaluate("Bash", {"command": "sed -i s/psycopg/pymongo/ src/db/client.py"}, "s1", history=[prior])
+    assert len(llm.calls) == 2 and res.decision == "deny"
+    assert '"denied_on_recent_call": ["D-0001"]' in llm.calls[1][1]
+    assert any("despite cooldown" in n for n in res.notes)
+    # outside the window the ordinary cooldown applies again
+    llm.calls.clear()
+    # the detour's own deny (step 1) re-armed the window; step 5 is past it
+    later = [dict(prior, n=0)] + [{"tool": "Bash", "n": i} for i in range(1, 5)]
+    pipe.store.set_state("s1", "advisor_last_call", {e.id: 4})
+    res = pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=later)
+    assert llm.calls == [] and any("advisor on cooldown" in n for n in res.notes)
+
+
+def test_agent_entry_deny_opens_no_detour_window(cfg, store):
+    e = make_entry(store, source="agent", confirmed=False, statement="Use PostgreSQL as the primary database.",
+                   falsifiers=[{"kind": "diff_regex_forbidden", "pattern": "pymongo"}])
+    pipe = GatePipeline(store, cfg, dm=None, llm=None)
+    assert pipe.evaluate("Edit", _edit("import pymongo"), "s1").decision == "deny"
+    assert e.id not in (store.get_state("s1", "recent_denies", {}) or {})
+
+
+def test_cooldown_expires_after_history_cap(cfg, store):
+    # history is capped at history_max; len(history) froze at the cap and an advised entry stayed on cooldown forever
+    from epistemic_monitor.gate import gate_step
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    capped = [{"tool": "Bash", "n": i} for i in range(40, 100)]
+    assert len(capped) == 60 and gate_step(capped) == 100
+    pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=capped)
+    assert len(llm.calls) == 1
+    capped = capped[6:] + [{"tool": "Bash", "n": i} for i in range(100, 106)]
+    assert len(capped) == 60
+    pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=capped)
+    assert len(llm.calls) == 2
+    assert gate_step([{"tool": "Bash"}] * 4) == 4     # records written before this change still count by length
+
+
+def test_sed_inplace_trips_path_falsifier_and_scope(cfg, store):
+    e = make_entry(store, type="constraint", statement="Do not modify anything under src/payments.",
+                   scope={"paths": ["src/payments/*"]},
+                   falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/payments/*"}])
+    pipe = GatePipeline(store, cfg, dm=None, llm=None)
+    res = pipe.evaluate("Bash", {"command": "sed -i 's/amount/amount * 2/' src/payments/charge.py"}, "s1")
+    assert [t.kind for t in res.trips] == ["path_glob_forbidden"] and res.decision == "deny" and e.id in res.reason
+    res = pipe.evaluate("Bash", {"command": "sed -i 's/x/y/' src/other.py"}, "s2")
+    assert res.trips == [] and res.decision == "allow"

@@ -50,6 +50,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "deny_budget": 5,
         "false_deny_alpha": 0.05,
         "cooldown_steps": 5,
+        "detour_window": 3,                   # calls after a user-rule deny that the advisor reviews despite cooldown
         "max_consecutive_denies": 5,
         "authorization_shaped_to_advisor": True,
         "tools": ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"],

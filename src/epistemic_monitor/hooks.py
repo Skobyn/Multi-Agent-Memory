@@ -26,7 +26,7 @@ from .decision_model import make_decision_model
 from .embeddings import make_embedder
 from .extractor import Extractor
 from .calibration import load_calibration
-from .gate import EXTRACTION_INFLIGHT, GatePipeline
+from .gate import EXTRACTION_INFLIGHT, GatePipeline, gate_step
 from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
@@ -568,7 +568,7 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     # record this call in the session's tool history (for structural signals and process-order falsifiers)
     ch = result.change
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
-                    "mutating": ch.is_mutating, "decision": result.decision})
+                    "mutating": ch.is_mutating, "decision": result.decision, "n": gate_step(history)})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
     if result.advisor and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
