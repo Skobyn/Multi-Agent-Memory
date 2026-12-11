@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 WRITES_SOURCE = "writes_source"
 NO_SOURCE_WRITE = "no_source_write"
@@ -19,11 +20,14 @@ _NON_SOURCE_PREFIX = re.compile(r'^(/tmp/|/dev/|/proc/|~?/\.cache/|\$\{?SCRATCH)
 _PATH = r'(?P<p>[~./$A-Za-z0-9_][^\s;|&<>"\'`]*)'
 _HARD_RESET = r'reset\s+--' + 'hard'  # split so the literal never appears in a shell command line
 
+# perl switches that take no argument and so may precede -i in one cluster (-Ilib, -Mstrict are not in-place)
+_PERL_NOARG = r'[0-9aclnpsStTuUwWX]'
+
 RULES: list[tuple[str, str]] = [
     ("redirect",       r'(?<![<\d])(?:\d?>>?|&>)\s*' + _PATH),
     ("tee",            r'\btee\s+(?:-[a-z]+\s+)*' + _PATH),
-    ("sed_inplace",    r'\bsed\b[^;&|\n]*?\s(?:-[a-zA-Z]*i|--in-place)'),   # -i, -ni, -i.bak, --in-place
-    ("perl_inplace",   r'\bperl\b[^;&|\n]*?\s-[a-zA-Z0-9]*i'),               # -pi, -i, -pie (suffix "e")
+    ("sed_inplace",    r'\bsed\b[^;&|\n]{0,256}?\s(?:-[a-zA-Z]*i|--in-place)'),   # -i, -ni, -i.bak, --in-place
+    ("perl_inplace",   r'\bperl\b[^;&|\n]{0,256}?\s-' + _PERL_NOARG + r'*i'),  # -pi, -i, -pie (suffix "e")
     ("formatter",      r'\b(?:black|isort|autopep8|ruff\s+(?:format|check\s+.*--fix)|prettier\s+.*(?:--write|-w)\b|gofmt\s+-w|rustfmt|eslint\s+.*--fix|biome\s+(?:format|check)\s+.*--write)\b'),
     ("codemod",        r'(?:^|[;&|]\s*|\bnpx\s+)(?:jscodeshift|codemod)\b|\bast-grep\s+.*(?:-U|--update-all)|\bcomby\s+.*-in-place'),
     ("patch_apply",    r'\b(?:git\s+apply|patch\b|git\s+am)\b'),
@@ -66,7 +70,8 @@ _SEGMENT_END = re.compile(r'^[;&|<>()]+$')
 def _segments(command: str) -> list[list[str]]:
     """Simple commands as shell words, split at ; && || | & and redirections (quote-aware)."""
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        # a newline ends a command; inside a quoted argument the inserted ";" stays part of that word
+        lex = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         tokens = list(lex)
     except ValueError:   # unbalanced quotes: no operands rather than wrong ones
@@ -80,7 +85,8 @@ def _segments(command: str) -> list[list[str]]:
     return [seg for seg in out if seg]
 
 
-def _script_then_files(args: list[str], script_flags: str, suffix_flag: str, long_script: tuple[str, ...]) -> list[str]:
+def _script_then_files(args: list[str], script_flags: str, suffix_flag: str, long_script: tuple[str, ...],
+                       value_flags: str = "") -> list[str]:
     """Operands of sed/perl: the first non-option is the script unless -e/-f (perl -e/-E) supplied one; the rest are
     the files edited in place. In a short-option cluster the in-place flag takes the rest as its backup suffix
     (``perl -pie`` is -p -i with suffix "e")."""
@@ -104,9 +110,9 @@ def _script_then_files(args: list[str], script_flags: str, suffix_flag: str, lon
             for j, ch in enumerate(t[1:]):
                 if ch == suffix_flag:
                     break
-                if ch in script_flags:
-                    has_script = True
-                    if j == len(t) - 2:   # the script is the next word
+                if ch in script_flags or ch in value_flags:
+                    has_script = has_script or ch in script_flags
+                    if j == len(t) - 2:   # the script (or the option's value) is the next word
                         i += 1
                     break
             continue
@@ -146,27 +152,50 @@ def _git_operands(args: list[str]) -> list[str]:
     return []
 
 
-def _inplace_paths(command: str) -> list[str]:
+def _plausible_path(p: str) -> bool:
+    """Drop words that are not file names: fd numbers (2>/dev/null), substitutions ($(...), backticks)."""
+    return (bool(p) and not p.isdigit() and "$" not in p and "`" not in p and not p.startswith("-")
+            and p not in ("{}", "+", ";") and not _is_non_source(p))
+
+
+def _inplace_paths(command: str) -> tuple[set[str] | None, list[str]]:
     """File operands of in-place editors. The write rules above match these commands but capture no path, so a rule
-    scoped to src/payments/* never saw `sed -i ... src/payments/charge.py` (adversarial probe, 2026-12-11)."""
+    scoped to src/payments/* never saw `sed -i ... src/payments/charge.py` (adversarial probe, 2026-12-11).
+    Also returns which in-place rules the parsed commands confirm (None when the command does not parse)."""
     paths: list[str] = []
-    for seg in _segments(command):
-        while seg and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', seg[0]) or seg[0] in ("sudo", "command", "env", "nohup")):
+    segments = _segments(command)
+    if not segments:
+        return None, []
+    confirmed: set[str] = set()
+    for seg in segments:
+        while seg and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', seg[0]):
             seg = seg[1:]
-        if not seg:
-            continue
-        prog = seg[0].rsplit("/", 1)[-1]
-        if prog in ("sed", "gsed") and any(t.startswith("-i") or t.startswith("--in-place") or
-                                           (re.match(r'^-[a-zA-Z]+$', t) and "i" in t) for t in seg[1:]):
-            paths += _script_then_files(seg[1:], "ef", "i", ("--expression", "--file"))
-        elif prog == "perl" and any(re.match(r'^-[a-zA-Z0-9]*i', t) for t in seg[1:]):
-            paths += _script_then_files(seg[1:], "eE", "i", ())
-        elif prog == "git":
+        # the editor may sit behind a wrapper (sudo -u bob, env -i, time, xargs, `do` in a loop): look at every word
+        names = [t.rsplit("/", 1)[-1] for t in seg]
+        for k, name in enumerate(names):
+            rest = seg[k + 1:]
+            if name in ("sed", "gsed") and any(t.startswith("-i") or t.startswith("--in-place") or
+                                               (re.match(r'^-[a-zA-Z]+$', t) and "i" in t) for t in rest):
+                confirmed.add("sed_inplace")
+                paths += _script_then_files(rest, "ef", "i", ("--expression", "--file"), value_flags="l")
+                break
+            if name == "perl" and any(re.match(r'^-' + _PERL_NOARG + r'*i', t) for t in rest):
+                confirmed.add("perl_inplace")
+                paths += _script_then_files(rest, "eE", "i", (), value_flags="IM")
+                break
+        if names and names[0] == "git":
             paths += _git_worktree_files(seg[1:])
-    return [p for p in paths if p and not _is_non_source(p)]
+    return confirmed, [p for p in paths if _plausible_path(p)]
 
 
 def classify(command: str) -> Classification:
+    """Cached: one gate evaluation classifies the same command many times (scope, falsifiers, is_mutating)."""
+    verdict, rules, paths = _classify(command)
+    return Classification(verdict, list(rules), list(paths))
+
+
+@lru_cache(maxsize=64)
+def _classify(command: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     hits: list[str] = []
     paths: list[str] = []
     for name, rx in _COMPILED:
@@ -177,10 +206,13 @@ def classify(command: str) -> Classification:
             hits.append(name)
             if p:
                 paths.append(p)
+    if {"sed_inplace", "perl_inplace", "git_worktree"} & set(hits):
+        # The verdict stays with the regex even when the parse finds no editor: `bash -c 'sed -i ...'` and
+        # `ssh host 'sed -i ...'` hide a real one in a quoted word, and ambiguity resolves toward writes_source.
+        _confirmed, extra = _inplace_paths(command)
+        paths += extra
     if hits:
-        if {"sed_inplace", "perl_inplace", "git_worktree"} & set(hits):
-            paths += _inplace_paths(command)
-        return Classification(WRITES_SOURCE, sorted(set(hits)), sorted(set(paths)))
+        return WRITES_SOURCE, tuple(sorted(set(hits))), tuple(sorted(set(paths)))
     if _OPAQUE.search(command) and not _READONLY.match(command):
-        return Classification(UNKNOWN, ["opaque"], [])
-    return Classification(NO_SOURCE_WRITE, [], [])
+        return UNKNOWN, ("opaque",), ()
+    return NO_SOURCE_WRITE, (), ()

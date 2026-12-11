@@ -527,6 +527,7 @@ class GatePipeline:
         window = int(self.g.get("detour_window", 3))
         recent_denies = {k: int(v) for k, v in (self.store.get_state(session_id, RECENT_DENIES, {}) or {}).items()
                          if 0 < step - int(v) <= window}
+        self._open_windows = set(recent_denies)
         for e in candidates:
             if e.id in res.flagged or e in auth_shaped:
                 if step - int(last_calls.get(e.id, -10**6)) >= cooldown:
@@ -648,7 +649,10 @@ class GatePipeline:
             self.store.set_state(session_id, "entry_denies", per_entry)
             step = getattr(self, "_step", gate_step(history))
             recent = dict(self.store.get_state(session_id, RECENT_DENIES, {}) or {})
-            recent.update({e: step for e in conflicts if e in by_id and by_id[e].user_authority})
+            # a deny inside an open window does not re-arm it: a chain of retries must not keep the advisor reviewing
+            # every call and spend the session's deny budget (diff review 2026-12-11)
+            recent.update({e: step for e in conflicts if e in by_id and by_id[e].user_authority
+                           and e not in getattr(self, "_open_windows", set())})
             self.store.set_state(session_id, RECENT_DENIES, recent)
         else:
             res.decision = "advisory"

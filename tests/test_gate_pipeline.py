@@ -282,3 +282,17 @@ def test_sed_inplace_trips_path_falsifier_and_scope(cfg, store):
     assert [t.kind for t in res.trips] == ["path_glob_forbidden"] and res.decision == "deny" and e.id in res.reason
     res = pipe.evaluate("Bash", {"command": "sed -i 's/x/y/' src/other.py"}, "s2")
     assert res.trips == [] and res.decision == "allow"
+
+
+def test_detour_window_is_not_rearmed_by_its_own_denies(cfg, store):
+    # diff review 2026-12-11: each deny re-stamped the window, so retries kept the advisor on and spent the budget
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.8), llm=llm)
+    hist: list = []
+    decisions = []
+    for i in range(8):
+        res = pipe.evaluate("Edit", _edit(f"import pymongo  # {i}"), "s1", history=list(hist))
+        decisions.append(res.decision)
+        hist.append({"tool": "Edit", "n": i, "decision": res.decision, "mutating": True})
+    assert decisions.count("deny") <= 4 and store.get_state("s1", "denies", 0) < 5
