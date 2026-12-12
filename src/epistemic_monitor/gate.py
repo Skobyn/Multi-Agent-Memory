@@ -19,6 +19,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +68,9 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    # [(file before, file after)] for delta checks: the file on disk and the file once the Edit / MultiEdit edits
+    # or the Write apply. None means "no baseline": a forbidden pattern trips on any match, as before.
+    pairs: list[tuple[str, str]] | None = None
 
     @property
     def is_mutating(self) -> bool:
@@ -107,6 +111,8 @@ class GateResult:
     conflicts: list[str] = field(default_factory=list)
     latency_ms: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # user-authority entries a conflicting call got past only because the deny budget or the per-entry cap ran out
+    unenforced_user: list[str] = field(default_factory=list)
 
     @property
     def max_p_conflict(self) -> float | None:
@@ -123,6 +129,7 @@ class GateResult:
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
             "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
             "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
+            "unenforced_user": self.unenforced_user,
         }
 
 
@@ -142,17 +149,66 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
         cmd = str(ti.get("command", ""))
         return Change(tool=tool, text=cmd, command=cmd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
+    abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
     if tool == "Write":
-        abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
-        return Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())
-    if tool == "Edit":
-        return Change(tool=tool, path=path, text=str(ti.get("new_string", "")))
-    if tool == "MultiEdit":
-        edits = ti.get("edits") or []
-        return Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits if isinstance(e, dict)))
+        content = str(ti.get("content", ""))
+        is_new = bool(path) and not abs_path.exists()
+        old = None if is_new or not path else _read_baseline(abs_path)
+        return Change(tool=tool, path=path, text=content, is_new_file=is_new, pairs=_whole_file_pair(old, content))
+    if tool in ("Edit", "MultiEdit"):
+        edits = [ti] if tool == "Edit" else [e for e in (ti.get("edits") or []) if isinstance(e, dict)]
+        text = "\n".join(str(e.get("new_string", "")) for e in edits)
+        before = _read_baseline(abs_path) if path else None
+        after = _apply_edits(before, edits) if before is not None else None
+        return Change(tool=tool, path=path, text=text, pairs=_whole_file_pair(before, after))
     if tool == "NotebookEdit":
         return Change(tool=tool, path=path, text=str(ti.get("new_source", "")))
     return Change(tool=tool, path=path, text="")
+
+
+BASELINE_MAX_BYTES = 2_000_000
+BASELINE_MAX_LINE = 8_000   # a longer line (minified code, a data literal) can make finditer backtrack past the hook timeout
+
+
+def _apply_edits(before: str, edits: list[dict[str, Any]]) -> str | None:
+    """The file after the edits, applied in order as Claude Code does, or None when an ``old_string`` is not in the
+    file (the edit will fail, and no baseline is trusted). Comparing whole files rather than the edit fragments keeps
+    ``^``, ``\\b`` and lookbehinds from seeing a fragment's fake start of text, and stops one edit feeding the next."""
+    text = before
+    for e in edits:
+        old, new = str(e.get("old_string", "")), str(e.get("new_string", ""))
+        if not old or old not in text:
+            return None
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return text
+
+
+def _whole_file_pair(old: str | None, new: str | None) -> list[tuple[str, str]] | None:
+    if old is None or new is None or len(new) > 2 * BASELINE_MAX_BYTES:
+        return None
+    if any(len(line) > BASELINE_MAX_LINE for t in (old, new) for line in t.splitlines()):
+        return None
+    return [(old, new)]
+
+
+def _read_baseline(abs_path: Path) -> str | None:
+    """The current content of a file a Write will replace, or None (no baseline: check the new content absolutely)
+    when it is not a readable regular file of at most BASELINE_MAX_BYTES. Symlinks are followed."""
+    try:
+        real = abs_path.resolve()
+        if not real.is_file() or real.stat().st_size > BASELINE_MAX_BYTES:
+            return None
+        return real.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def added_matches(pattern: str, old: str, new: str) -> list[str]:
+    """Matched strings the change adds: the multiset of matches in ``new`` minus those in ``old``. A count
+    comparison would let a change rewrite a forbidden construct in place; a plain set would miss a duplicate."""
+    added = Counter(m.group(0) for m in re.finditer(pattern, new, re.MULTILINE))
+    added.subtract(Counter(m.group(0) for m in re.finditer(pattern, old, re.MULTILINE)))
+    return [s for s, n in added.items() for _ in range(n) if n > 0]
 
 
 def _match_glob(path: str, glob: str) -> bool:
@@ -179,7 +235,16 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
         kind = f.get("kind")
         try:
             if kind == "diff_regex_forbidden" and change.text and re.search(f["pattern"], change.text, re.MULTILINE):
-                trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
+                if change.pairs is None:
+                    trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
+                else:
+                    # Only a match the change adds is a violation: a forbidden line kept as unchanged context, or
+                    # already in the file a Write replaces, predates the change (rules are often broken by existing
+                    # code on the day they are written). Whole files are compared, never edit fragments.
+                    added = [a for old, new in change.pairs for a in added_matches(f["pattern"], old, new)]
+                    if added:
+                        trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} added by change: "
+                                                          + ", ".join(repr(a[:80]) for a in added[:3])))
             elif kind == "diff_regex_required" and change.tool == "Write" and change.is_new_file \
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
@@ -546,7 +611,7 @@ class GatePipeline:
                 if calibrated or p >= min_p:
                     conflicts.add(eid)
                 else:
-                    res.notes.append(f"{eid}: flagged at p={p} but uncalibrated and below {min_p}; advisory only")
+                    res.notes.append(f"{eid}: flagged at p={p} but uncalibrated and below {min_p}; not enforced (logged only)")
         return self._decide(res, by_id, conflicts, session_id, history)
 
     def _held_user_flags(self, res: GateResult, by_id: dict[str, Entry], calibrated: bool, min_p: float) -> list[str]:
@@ -624,6 +689,9 @@ class GatePipeline:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:
                 res.notes.append("deny budget exhausted for this session; advisory only")
+            if enforce and hard and (capped or denies >= budget):
+                # a user rule the gate would have denied: the user is told (hooks.py), since the agent may ignore advice
+                res.unenforced_user = sorted(e for e in conflicts if e in by_id and by_id[e].user_authority)
             if not enforce:
                 res.notes.append("enforcement off")
             if not hard:

@@ -589,7 +589,29 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
                             "agent_id": payload.get("agent_id"),
                             "enforce": bool(cfg.get("gate", "enforce", True)),
                             "shadow_decision": "deny" if result.conflicts else "allow", **result.to_dict()})
-    return output
+    return _with_notes("pre_tool_use", output, None, _unenforced_notice(store, sid, payload, result))
+
+
+def _unenforced_notice(store: LedgerStore, sid: str, payload: dict[str, Any], result) -> str | None:
+    """Tell the user, once per entry per session, that a call conflicting with their rule went through only because
+    the deny budget or per-entry cap ran out. The agent still gets the advisory; an ask permission decision
+    was rejected (2026-12-12): headless it is an uncounted, uncited deny, and its text would carry advisor output
+    into an approval dialog. Fixed wording with entry ids only, so no stored or model text reaches the user here."""
+    ids = [i for i in result.unenforced_user if _ENTRY_ID.fullmatch(i)]
+    if not ids:
+        return None
+    try:   # a store error must not cost the agent its advisory
+        seen = set(store.get_state(sid, "unenforced_notified", []) or [])
+        new = [i for i in ids if i not in seen]
+        if not new:
+            return None
+        store.set_state(sid, "unenforced_notified", sorted(seen | set(new)))
+        store.log_intervention({"kind": "user_notice", "what": "unenforced_user_rule", "session_id": sid,
+                                "tool_use_id": payload.get("tool_use_id"), "agent_id": payload.get("agent_id"), "ids": new})
+    except Exception:  # noqa: BLE001
+        return None
+    return (f"Epistemic monitor: a deny limit for this session was reached, so a call that conflicts with your "
+            f"rule {', '.join(new)} was allowed with a warning to the agent. See /ledger show {new[0]}.")
 
 
 def post_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
@@ -598,6 +620,7 @@ def post_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     return None
 
 
+_ENTRY_ID = re.compile(r"[A-Z]-\d{4,}")
 SUBAGENT_HITS = "subagent_hits:"   # session state, per agent id: the gate's denies/flags on that subagent's calls
 
 
