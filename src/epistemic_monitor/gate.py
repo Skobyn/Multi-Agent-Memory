@@ -68,8 +68,8 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
-    # (old, new) text pairs for delta checks: one per Edit / MultiEdit edit, or (file on disk, new content) for a
-    # Write over an existing file. None means "no baseline": a forbidden pattern trips on any match, as before.
+    # [(file before, file after)] for delta checks: the file on disk and the file once the Edit / MultiEdit edits
+    # or the Write apply. None means "no baseline": a forbidden pattern trips on any match, as before.
     pairs: list[tuple[str, str]] | None = None
 
     @property
@@ -149,26 +149,46 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
         cmd = str(ti.get("command", ""))
         return Change(tool=tool, text=cmd, command=cmd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
+    abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
     if tool == "Write":
-        abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
         content = str(ti.get("content", ""))
         is_new = bool(path) and not abs_path.exists()
         old = None if is_new or not path else _read_baseline(abs_path)
-        return Change(tool=tool, path=path, text=content, is_new_file=is_new,
-                      pairs=[(old, content)] if old is not None else None)
-    if tool == "Edit":
-        new = str(ti.get("new_string", ""))
-        return Change(tool=tool, path=path, text=new, pairs=[(str(ti.get("old_string", "")), new)])
-    if tool == "MultiEdit":
-        edits = [e for e in (ti.get("edits") or []) if isinstance(e, dict)]
-        return Change(tool=tool, path=path, text="\n".join(str(e.get("new_string", "")) for e in edits),
-                      pairs=[(str(e.get("old_string", "")), str(e.get("new_string", ""))) for e in edits])
+        return Change(tool=tool, path=path, text=content, is_new_file=is_new, pairs=_whole_file_pair(old, content))
+    if tool in ("Edit", "MultiEdit"):
+        edits = [ti] if tool == "Edit" else [e for e in (ti.get("edits") or []) if isinstance(e, dict)]
+        text = "\n".join(str(e.get("new_string", "")) for e in edits)
+        before = _read_baseline(abs_path) if path else None
+        after = _apply_edits(before, edits) if before is not None else None
+        return Change(tool=tool, path=path, text=text, pairs=_whole_file_pair(before, after))
     if tool == "NotebookEdit":
         return Change(tool=tool, path=path, text=str(ti.get("new_source", "")))
     return Change(tool=tool, path=path, text="")
 
 
 BASELINE_MAX_BYTES = 2_000_000
+BASELINE_MAX_LINE = 8_000   # a longer line (minified code, a data literal) can make finditer backtrack past the hook timeout
+
+
+def _apply_edits(before: str, edits: list[dict[str, Any]]) -> str | None:
+    """The file after the edits, applied in order as Claude Code does, or None when an ``old_string`` is not in the
+    file (the edit will fail, and no baseline is trusted). Comparing whole files rather than the edit fragments keeps
+    ``^``, ``\\b`` and lookbehinds from seeing a fragment's fake start of text, and stops one edit feeding the next."""
+    text = before
+    for e in edits:
+        old, new = str(e.get("old_string", "")), str(e.get("new_string", ""))
+        if not old or old not in text:
+            return None
+        text = text.replace(old, new) if e.get("replace_all") else text.replace(old, new, 1)
+    return text
+
+
+def _whole_file_pair(old: str | None, new: str | None) -> list[tuple[str, str]] | None:
+    if old is None or new is None or len(new) > 2 * BASELINE_MAX_BYTES:
+        return None
+    if any(len(line) > BASELINE_MAX_LINE for t in (old, new) for line in t.splitlines()):
+        return None
+    return [(old, new)]
 
 
 def _read_baseline(abs_path: Path) -> str | None:
@@ -220,7 +240,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                 else:
                     # Only a match the change adds is a violation: a forbidden line kept as unchanged context, or
                     # already in the file a Write replaces, predates the change (rules are often broken by existing
-                    # code on the day they are written). Each MultiEdit edit is compared on its own.
+                    # code on the day they are written). Whole files are compared, never edit fragments.
                     added = [a for old, new in change.pairs for a in added_matches(f["pattern"], old, new)]
                     if added:
                         trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} added by change: "

@@ -3,7 +3,7 @@ import os
 
 from helpers import make_entry
 
-from epistemic_monitor.gate import GatePipeline, added_matches, run_tier0, BASELINE_MAX_BYTES
+from epistemic_monitor.gate import GatePipeline, added_matches, run_tier0, BASELINE_MAX_BYTES, BASELINE_MAX_LINE
 
 PAT = r"\bimport\s+pymongo\b|\bMongoClient\([^)]*\)"
 
@@ -15,6 +15,13 @@ def _entry(store, source="user"):
 
 def _edit(old, new, path="src/db/client.py", **kw):
     return {"file_path": path, "old_string": old, "new_string": new, **kw}
+
+
+def _disk(root, text, rel="src/db/client.py"):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return p
 
 
 def _kinds(store, tool, ti, cwd):
@@ -30,11 +37,13 @@ def test_added_matches_is_a_multiset_difference():
 
 def test_edit_keeping_a_forbidden_line_as_context_is_not_tripped(store, tmp_path):
     _entry(store)
+    _disk(tmp_path, "import pymongo\nx = 1\n")
     assert _kinds(store, "Edit", _edit("import pymongo\nx = 1", "import pymongo\nx = 2"), tmp_path) == []
 
 
 def test_agent_entry_context_kept_is_allowed_by_the_pipeline(cfg, store):
     _entry(store, source="agent")
+    _disk(cfg.cwd, "import pymongo\nx = 1\n")
     res = GatePipeline(store, cfg, dm=None, llm=None).evaluate(
         "Edit", _edit("import pymongo\nx = 1", "import pymongo\nx = 2"), "s1")
     assert res.decision != "deny" and not res.trips
@@ -42,6 +51,7 @@ def test_agent_entry_context_kept_is_allowed_by_the_pipeline(cfg, store):
 
 def test_user_entry_context_kept_is_not_denied_but_still_a_candidate(cfg, store):
     e = _entry(store)
+    _disk(cfg.cwd, "import pymongo\nx = 1\n")
     res = GatePipeline(store, cfg, dm=None, llm=None).evaluate(
         "Edit", _edit("import pymongo\nx = 1", "import pymongo\nx = 2"), "s1")
     assert not res.trips and res.decision != "deny"
@@ -50,20 +60,27 @@ def test_user_entry_context_kept_is_not_denied_but_still_a_candidate(cfg, store)
 
 def test_rewriting_the_forbidden_construct_in_place_trips(store, tmp_path):
     _entry(store)
+    _disk(tmp_path, "c = MongoClient(LEGACY)\n")
     assert _kinds(store, "Edit", _edit("c = MongoClient(LEGACY)", "c = MongoClient(PROD_URI)"), tmp_path) == ["diff_regex_forbidden"]
 
 
 def test_duplicating_the_forbidden_line_trips(store, tmp_path):
     _entry(store)
+    _disk(tmp_path, "import pymongo\n")
     assert _kinds(store, "Edit", _edit("import pymongo", "import pymongo\nimport pymongo"), tmp_path) == ["diff_regex_forbidden"]
 
 
-def test_multiedit_is_compared_per_edit(store, tmp_path):
+def test_multiedit_is_compared_as_a_whole_file(store, tmp_path):
     _entry(store)
+    _disk(tmp_path, "import pymongo\nx = 1\ndef f():\n    pass\n")
     smuggle = {"file_path": "src/db/client.py", "edits": [
         {"old_string": "import pymongo\n", "new_string": ""},
         {"old_string": "def f():", "new_string": "import pymongo\ndef f():"}]}
-    assert _kinds(store, "MultiEdit", smuggle, tmp_path) == ["diff_regex_forbidden"]
+    assert _kinds(store, "MultiEdit", smuggle, tmp_path) == []   # a move: the file ends with what it had
+    swap = {"file_path": "src/db/client.py", "edits": [
+        {"old_string": "import pymongo\n", "new_string": ""},
+        {"old_string": "def f():", "new_string": "c = MongoClient(URI)\ndef f():"}]}
+    assert _kinds(store, "MultiEdit", swap, tmp_path) == ["diff_regex_forbidden"]
     context = {"file_path": "src/db/client.py", "edits": [
         {"old_string": "import pymongo\nx = 1", "new_string": "import pymongo\nx = 2"}]}
     assert _kinds(store, "MultiEdit", context, tmp_path) == []
@@ -71,6 +88,7 @@ def test_multiedit_is_compared_per_edit(store, tmp_path):
 
 def test_replace_all_context_only_and_adding(store, tmp_path):
     _entry(store)
+    _disk(tmp_path, "import pymongo\nx\nimport pymongo\nx\n")
     assert _kinds(store, "Edit", _edit("import pymongo\nx", "import pymongo\ny", replace_all=True), tmp_path) == []
     assert _kinds(store, "Edit", _edit("x", "import pymongo", replace_all=True), tmp_path) == ["diff_regex_forbidden"]
 
@@ -119,3 +137,31 @@ def test_notebook_and_bash_unchanged(store, tmp_path):
     _entry(store)
     assert _kinds(store, "NotebookEdit", {"notebook_path": "src/db/n.ipynb", "new_source": "import pymongo"},
                   tmp_path) == ["diff_regex_forbidden"]
+
+
+def test_edit_without_a_baseline_is_checked_absolutely(store, tmp_path):
+    _entry(store)   # no file on disk, or old_string not in it: the edit would fail; no baseline is trusted
+    assert _kinds(store, "Edit", _edit("import pymongo\nx = 1", "import pymongo\nx = 2"), tmp_path) == ["diff_regex_forbidden"]
+    _disk(tmp_path, "y = 1\n")
+    assert _kinds(store, "Edit", _edit("import pymongo\nx = 1", "import pymongo\nx = 2"), tmp_path) == ["diff_regex_forbidden"]
+
+
+def test_fragment_context_cannot_hide_an_added_match(store, tmp_path):
+    """Review of the diff: a fragment's fake start of text let ``\\b`` and ``^`` match out of context."""
+    _entry(store)
+    _disk(tmp_path, "x = 1\n")
+    chain = {"file_path": "src/db/client.py", "edits": [
+        {"old_string": "x = 1", "new_string": "x = 1  # reimport pymongo"},
+        {"old_string": "import pymongo", "new_string": "\nimport pymongo"}]}
+    assert _kinds(store, "MultiEdit", chain, tmp_path) == ["diff_regex_forbidden"]
+    make_entry(store, source="user", confirmed=False, scope={"paths": ["src/p/*"]},
+               falsifiers=[{"kind": "diff_regex_forbidden", "pattern": r"^import pickle"}])
+    _disk(tmp_path, "# do not import pickle here\n", "src/p/a.py")
+    ti = {"file_path": "src/p/a.py", "old_string": "import pickle here", "new_string": "\nimport pickle"}
+    assert _kinds(store, "Edit", ti, tmp_path) == ["diff_regex_forbidden"]
+
+
+def test_a_very_long_line_falls_back_to_the_absolute_check(store, tmp_path):
+    _entry(store)
+    p = _disk(tmp_path, "import pymongo\nblob = '" + "a" * (BASELINE_MAX_LINE + 1) + "'\n")
+    assert _kinds(store, "Write", {"file_path": str(p), "content": "import pymongo\n"}, tmp_path) == ["diff_regex_forbidden"]

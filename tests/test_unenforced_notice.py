@@ -56,3 +56,25 @@ def test_the_gate_never_returns_ask():
     src = pathlib.Path(__file__).resolve().parents[1] / "src" / "epistemic_monitor"
     for f in src.glob("*.py"):
         assert '"ask"' not in f.read_text(), f
+
+
+def test_a_store_error_keeps_the_advisory(cfg, monkeypatch):
+    from epistemic_monitor import hooks
+    from epistemic_monitor.store import LedgerStore as S
+    _offline(monkeypatch)
+    _seed(cfg)
+    outs = [_run("pre_tool_use", _call(i), cfg) for i in range(5)]
+    real = S.set_state
+
+    def boom(self, sid, key, value):
+        if key == "unenforced_notified":
+            raise RuntimeError("disk full")
+        return real(self, sid, key, value)
+    monkeypatch.setattr(S, "set_state", boom)
+    out = _run("pre_tool_use", _call(5), cfg)
+    assert "additionalContext" in out["hookSpecificOutput"] and not out.get("systemMessage")
+
+
+def test_long_entry_ids_are_kept():
+    from epistemic_monitor.hooks import _ENTRY_ID
+    assert _ENTRY_ID.fullmatch("D-1234567") and not _ENTRY_ID.fullmatch("D-12\nSUPERSEDE")
