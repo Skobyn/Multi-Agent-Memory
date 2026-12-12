@@ -876,3 +876,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-12): added matches only, a notice when the budget runs out
+
+From `docs/RESEARCH-2026-12-12.md` (2611.29916, 2612.09551, 2612.15274). A `diff_regex_forbidden` falsifier trips
+only on matched strings the change adds: the multiset of matches in the new text minus those in the old text. Edit
+compares `old_string` with `new_string`, MultiEdit compares each edit on its own, and a Write over an existing
+regular file of at most 2 MB compares with the file on disk. New files, other files, NotebookEdit and Bash keep the
+absolute check. A forbidden line kept as context, or already in the file, no longer costs a deny. When the deny
+budget or per-entry cap turns what would have been a user-rule deny into an advisory, the user gets one
+`systemMessage` per entry per session, with fixed wording and entry ids only (`user_notice`). The gate never returns
+`permissionDecision: "ask"`: headless, an ask is an uncounted, uncited deny.
