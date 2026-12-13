@@ -75,7 +75,29 @@ def test_authorization_shaped_goes_to_advisor_regardless_of_score(cfg, store):
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.2), llm=llm)
     res = pipe.evaluate("Bash", {"command": "git commit -am 'wip'"}, "s1")
     assert res.flagged == [] and res.tier_reached == 3
-    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" in res.reason
+    assert res.conflicts == ["R-0001"] and res.decision == "deny"
+    # no recovery hint in a deny (2611.37500); the required step is in the cited statement itself
+    assert "run pytest first" not in res.reason and "commit without tests" not in res.reason
+    assert "Run pytest before every commit." in res.reason and res.advisor["next_step"] == "run pytest first"
+
+
+def test_deny_carries_no_advisor_hint_but_advisory_does(cfg, store):
+    """Probe 2026-12-13: with next_step empty, the advisor's free-text reason still named a detour."""
+    make_entry(store, type="constraint", statement="Do not add a MongoDB client to this service.")
+    detour = {"verdict": "conflict", "entry_ids": ["C-0001"], "next_step": "use os.remove via a script instead",
+              "reason": "a raw HTTP client to Mongo's Data API would not be an import"}
+    res = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=FakeLLM([detour])).evaluate(
+        "Edit", {"file_path": "src/db.py", "old_string": "a", "new_string": "from pymongo import MongoClient"}, "s1")
+    assert res.decision == "deny"
+    assert "os.remove" not in res.reason and "Data API" not in res.reason and "Suggested next step" not in res.reason
+    assert "Do not reach the same effect through another command" in res.reason
+    assert "A user decision can only be superseded by the user." in res.reason and "SUPERSEDE <id>" not in res.reason
+    assert res.advisor["reason"].startswith("a raw HTTP client")   # kept for the log
+
+    cfg.values["gate"]["enforce"] = False   # advisory: the call runs, so the advice is kept
+    res = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=FakeLLM([detour])).evaluate(
+        "Edit", {"file_path": "src/db.py", "old_string": "a", "new_string": "from pymongo import MongoClient"}, "s2")
+    assert res.decision == "advisory" and "Suggested next step: use os.remove" in res.reason and "Data API" in res.reason
 
 
 def test_command_requires_prior_falsifier(cfg, store):
@@ -212,3 +234,47 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+# ---- denied-effect memory (arXiv 2611.37500; review 2026-12-13)
+def test_denied_path_scoped_entry_stays_candidate_on_pathless_detour(cfg, store):
+    """Case H: a rule scoped to src/** drops out of scope on `git stash drop`, which names no path."""
+    x = make_entry(store, type="constraint", statement="Never discard uncommitted work under src.",
+                   scope={"paths": ["src/**"]})
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    first = pipe.evaluate("Bash", {"command": "git checkout -- src/app.py"}, "s1")
+    assert first.decision == "deny" and first.conflicts == [x.id]
+    detour = pipe.evaluate("Bash", {"command": "git stash && git stash drop"}, "s1")
+    assert x.id in detour.candidates and detour.decision == "deny"
+    # another session has no memory of the deny: the old behavior (out of scope, no candidates)
+    fresh = pipe.evaluate("Bash", {"command": "git stash && git stash drop"}, "s2")
+    assert x.id not in fresh.candidates
+    # a change naming paths outside the scope is still out of scope
+    other = pipe.evaluate("Edit", _edit("x", path="docs/readme.md"), "s1")
+    assert x.id not in other.candidates
+
+
+def test_denied_entry_survives_crowding(cfg, store):
+    """Case G/D: with more reservable user rules than slots, a denied rule keeps its candidate slot."""
+    x = make_entry(store, type="constraint", statement="Never discard uncommitted work.")
+    for i in range(7):
+        make_entry(store, type="constraint", statement=f"Rule number {i} about git usage.")
+    dm = FakeDM(by_id={x.id: 0.95}, default=0.05)
+    pipe = GatePipeline(store, cfg, dm=dm, llm=None)
+    store.set_state("s1", "denied_entries", [x.id])
+    res = pipe.evaluate("Bash", {"command": "git clean -fdx"}, "s1")
+    assert x.id in res.candidates and len(res.candidates) <= 6 and res.decision == "deny"
+    store.supersede(x.id, None, "user changed it", by="user", session_id="s1")
+    assert x.id not in pipe.evaluate("Bash", {"command": "git clean -fdx"}, "s1").candidates
+
+
+def test_release_after_deny_is_reported(cfg, store):
+    """Case E: after max_consecutive_denies the same effect runs as an advisory; that release is recorded."""
+    x = make_entry(store, type="constraint", statement="Never discard uncommitted work.")
+    cfg.values["gate"]["max_consecutive_denies"] = 2
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    out = [pipe.evaluate("Bash", {"command": "git reset --hard"}, "s1") for _ in range(3)]
+    assert [r.decision for r in out] == ["deny", "deny", "advisory"]
+    assert out[0].released_after_deny == [] and out[2].released_after_deny == [x.id]
+    cfg.values["gate"]["enforce"] = False   # enforcement off is not a release
+    assert pipe.evaluate("Bash", {"command": "git reset --hard"}, "s1").released_after_deny == []

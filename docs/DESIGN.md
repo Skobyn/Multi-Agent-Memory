@@ -264,10 +264,20 @@ Tiers run in order and short-circuit:
 - **Resample before deny.** First conflict on an entry in this turn → `permissionDecision:
   "deny"` with a reason that cites the entry and asks for one of two things: revise the change,
   or supersede explicitly with `SUPERSEDE D-0042: <reason>` (caught at `Stop`; writes a
-  supersession event subject to the authority rule in §3). The reason carries the citation and
-  the `next_step`, not the monitor's full rationale: Retrying-vs-Resampling (2605.26047 §4.1)
+  supersession event subject to the authority rule in §3). The reason carries the citation
+  only, not the monitor's rationale: Retrying-vs-Resampling (2605.26047 §4.1)
   shows that feeding the monitor's reasoning back lets a responsive agent lower its suspicion
-  score without changing behavior. When the Tier 2 score lands within ±0.1 of τ, draw two more
+  score without changing behavior. Since 2026-12-13 a deny also drops the advisor's `next_step`
+  and its free-text `reason` (both stay in the log; an advisory keeps them): one sentence of
+  recovery advice in a denial raised the rate at which agents reached the denied effect through
+  another tool from 3-30% to 46-100% (2611.37500). The fixed text tells the agent not to reach
+  the same effect another way, offers `SUPERSEDE` only for entries not made by the user, and says
+  a user decision can only be superseded by the user. An entry denied in a session stays a Tier 1
+  candidate for the rest of it (`gate.denied_memory_max`, default 3, most recent first, right
+  after path-scoped matches), with the tool scope ignored and the path scope applied only when the
+  change names target paths, so `git stash drop` after a denied `git checkout -- src/x` is still
+  judged against the rule. When the cap or the deny budget lets an earlier-denied entry through as
+  an advisory, the user gets a `systemMessage` (`released_after_deny`). When the Tier 2 score lands within ±0.1 of τ, draw two more
   Jev samples with paraphrased instructions and aggregate by **max** (the aggregation that
   gained +10 pp safety at zero usefulness cost in that paper); min-aggregation is never used.
   Cooldown θc = 5 tool calls between Tier 3 calls on the same entry; after θi = 5 consecutive

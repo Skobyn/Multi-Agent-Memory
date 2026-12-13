@@ -583,6 +583,12 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
             notes.append("Epistemic monitor (first edit review): " + result.advisor["next_step"])
         if notes:
             output = hooklib.additional_context("pre_tool_use", "\n".join(notes))
+    if result.released_after_deny:
+        ids = ", ".join(result.released_after_deny)
+        output = _with_notes("pre_tool_use", output, None,
+                             f"Epistemic monitor: {ids} was denied earlier in this session and this {tool} call now "
+                             f"runs with a citation only (deny cap or session budget reached). Check it if that "
+                             f"rule still stands.")
     if payload.get("agent_id") and result.decision in ("deny", "advisory") and result.conflicts:
         _note_subagent_hit(store, sid, str(payload["agent_id"]), result.conflicts, result.decision)
     store.log_intervention({"kind": "gate", "session_id": sid, "tool_use_id": payload.get("tool_use_id"),
