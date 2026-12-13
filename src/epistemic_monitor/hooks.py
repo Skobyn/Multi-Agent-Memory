@@ -239,8 +239,9 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
         record["turn_check_p"] = round(r.p_true, 3)
         if r.p_true >= float(cfg.get("gate", "stop_threshold", 0.8)):
             reason = (f"Epistemic monitor: before finishing, reconcile this {who} with the recorded decisions. "
-                      "It appears to state or rely on something that contradicts one of them. Either correct it, "
-                      "or supersede the entry explicitly with `SUPERSEDE <id>: <reason>`.\n" +
+                      "It appears to state or rely on something that contradicts one of them. Correct it, or tell the "
+                      "user plainly which decision stands in the way; a user decision can only be superseded by the "
+                      "user.\n" +
                       "\n".join(f"- {e['id']}: {e['statement']}" for e in listed))
             record["blocked"] = True
             return hooklib.block(reason)
@@ -570,7 +571,9 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    # not on a deny: the advice is withheld from the agent there (2611.37500), and fed back to the advisor it would
+    # read the agent's detour as "followed the advice" on the next call (review 2026-12-13)
+    if result.advisor and result.advisor.get("next_step") and result.decision != "deny":
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
     if result.decision == "deny":

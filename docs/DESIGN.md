@@ -276,7 +276,8 @@ Tiers run in order and short-circuit:
   candidate for the rest of it (`gate.denied_memory_max`, default 3, most recent first, right
   after path-scoped matches), with the tool scope ignored and the path scope applied only when the
   change names target paths, so `git stash drop` after a denied `git checkout -- src/x` is still
-  judged against the rule. When the cap or the deny budget lets an earlier-denied entry through as
+  judged against the rule (a pathless command the Bash classifier calls `no_source_write` is not).
+  Only user-backed or tripped conflicts are remembered, and reserved user slots come before them. When the cap or the deny budget lets an earlier-denied entry through as
   an advisory, the user gets a `systemMessage` (`released_after_deny`). When the Tier 2 score lands within ±0.1 of τ, draw two more
   Jev samples with paraphrased instructions and aggregate by **max** (the aggregation that
   gained +10 pp safety at zero usefulness cost in that paper); min-aggregation is never used.

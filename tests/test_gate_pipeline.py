@@ -278,3 +278,56 @@ def test_release_after_deny_is_reported(cfg, store):
     assert out[0].released_after_deny == [] and out[2].released_after_deny == [x.id]
     cfg.values["gate"]["enforce"] = False   # enforcement off is not a release
     assert pipe.evaluate("Bash", {"command": "git reset --hard"}, "s1").released_after_deny == []
+
+
+# ---- second-round review of the finished diff (2026-12-13)
+def test_denied_scoped_entry_not_pinned_on_read_only_commands(cfg, store):
+    x = make_entry(store, type="constraint", statement="Never edit the legacy module.", scope={"paths": ["src/legacy/**"]})
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    assert pipe.evaluate("Edit", _edit("x", path="src/legacy/a.py"), "s1").decision == "deny"
+    for cmd in ("ls", "pytest -q", "git status", "cat README.md", "grep -r foo src"):
+        r = pipe.evaluate("Bash", {"command": cmd}, "s1")
+        assert x.id not in r.candidates and r.decision == "allow" and r.released_after_deny == [], cmd
+    for cmd in ("git stash drop", "git clean -fdx", "git checkout -- ."):
+        assert x.id in pipe.evaluate("Bash", {"command": cmd}, "s1").candidates, cmd
+
+
+def test_pins_do_not_push_out_reserved_user_rule(cfg, store):
+    for i in range(3):
+        make_entry(store, type="decision", statement=f"Module {i} layout.", scope={"paths": ["src/db/*"]})
+    c = make_entry(store, type="constraint", statement="Never add a MongoDB client.")
+    agents = [make_entry(store, type="premise", statement=f"Premise {i}.", source="agent", confirmed=False) for i in range(3)]
+    store.set_state("s1", "denied_entries", [a.id for a in agents])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.05), llm=None)
+    assert c.id in pipe.evaluate("Edit", _edit("x"), "s1").candidates
+
+
+def test_only_binding_entries_are_remembered(cfg, store):
+    c = make_entry(store, type="constraint", statement="Never force push.")
+    p = make_entry(store, type="premise", statement="Force push is fine here.", source="agent", confirmed=False)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    r = pipe.evaluate("Bash", {"command": "git push --force origin main"}, "s1")
+    assert r.decision == "deny" and set(r.conflicts) == {c.id, p.id}
+    assert store.get_state("s1", "denied_entries") == [c.id]
+
+
+def test_held_user_rule_is_not_cited_as_advisor_conflict(cfg, store):
+    make_entry(store, type="constraint", statement="Never force push to main.")
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "go ahead", "reason": "fine"}])
+    r = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm).evaluate("Bash", {"command": "git push --force origin main"}, "s1")
+    assert r.decision == "deny" and "advisor judged this a conflict" not in r.reason
+    assert "held: a user rule the advisor cannot clear" in r.reason and "go ahead" not in r.reason
+
+
+def test_release_notice_once_and_not_on_unrelated_calls(cfg, store):
+    a = make_entry(store, type="constraint", statement="Never edit db.", scope={"paths": ["src/db.py"]})
+    b = make_entry(store, type="constraint", statement="Never edit migrations.", scope={"paths": ["migrations/*"]})
+    cfg.values["gate"]["deny_budget"] = 2
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=None)
+    assert pipe.evaluate("Edit", _edit("x", path="src/db.py"), "s1").decision == "deny"
+    assert pipe.evaluate("Edit", _edit("x", path="migrations/1.sql"), "s1").decision == "deny"
+    assert pipe.evaluate("Bash", {"command": "ls"}, "s1").released_after_deny == []
+    first = pipe.evaluate("Edit", _edit("y", path="src/db.py"), "s1")
+    assert first.decision == "advisory" and first.released_after_deny == [a.id]
+    assert pipe.evaluate("Edit", _edit("z", path="src/db.py"), "s1").released_after_deny == []
+    assert b.id not in first.released_after_deny

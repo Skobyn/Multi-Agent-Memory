@@ -510,3 +510,20 @@ def test_release_after_deny_tells_the_user(cfg, store, monkeypatch):
     assert "permissionDecision" not in second["hookSpecificOutput"]
     assert "C-0001 was denied earlier" in second["systemMessage"]
     assert _logged(cfg, "gate")[-1]["released_after_deny"] == ["C-0001"]
+
+
+def test_deny_does_not_feed_advice_back_to_the_advisor(cfg, store, monkeypatch):
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["D-0001"], "next_step": "use a raw HTTP client", "reason": "x"}])
+    _offline(monkeypatch, llm=llm, dm=FakeDM(default=0.95))
+    monkeypatch.setattr(hooks, "make_llm", lambda section: llm)
+    make_entry(store)
+    store.close()
+    out = _run("pre_tool_use", {"tool_name": "Edit", "tool_use_id": "t1",
+                                "tool_input": {"file_path": "src/db/client.py", "old_string": "a",
+                                               "new_string": "from pymongo import MongoClient  # replace the database client"}}, cfg)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    s = LedgerStore(cfg)
+    try:
+        assert not s.get_state("s1", "last_advice", "")
+    finally:
+        s.close()
