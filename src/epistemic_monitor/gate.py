@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bash_classifier import WRITES_SOURCE, Classification, classify
+from .bash_classifier import NO_SOURCE_WRITE, WRITES_SOURCE, Classification, classify
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -105,6 +105,7 @@ class GateResult:
     flagged: list[str] = field(default_factory=list)
     advisor: dict[str, Any] | None = None
     conflicts: list[str] = field(default_factory=list)
+    released_after_deny: list[str] = field(default_factory=list)   # conflicts denied earlier, now let through (cap/budget)
     latency_ms: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -122,7 +123,7 @@ class GateResult:
             "decision": self.decision, "reason": self.reason[:2000], "structural": self.structural,
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
             "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
-            "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
+            "released_after_deny": self.released_after_deny, "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
         }
 
 
@@ -170,6 +171,31 @@ def entry_in_scope(entry: Entry, change: Change) -> bool:
             return False
         return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
     return True
+
+
+def detour_in_scope(entry: Entry, change: Change) -> bool:
+    """Scope test for an entry the gate already denied in this session (arXiv 2611.37500: after a denial agents
+    reach the same effect through another tool). The tool scope is ignored, since a detour is by definition another
+    tool or command. A path scope still applies when the change names target paths; a writing command that names
+    none (``git stash drop``, ``git checkout -- .``, ``git clean -fdx``) can reach any path, so the entry stays a
+    candidate instead of dropping out as ``entry_in_scope`` drops it. A pathless command the classifier calls
+    read-only (``ls``, ``pytest``, ``git status``) does not: it cannot reach the denied effect, and scoring it
+    would turn every later read into a deny candidate (review 2026-12-13)."""
+    if not entry.scope.paths:
+        return True
+    if change.tool == "Bash":
+        c = classify(change.command)
+        if not c.paths:
+            return c.verdict != NO_SOURCE_WRITE
+        targets = c.paths
+    else:
+        targets = [change.path] if change.path else []
+        if not targets:
+            return True
+    return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
+
+
+DENIED_STATE = "denied_entries"
 
 
 def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[dict[str, Any]] | None = None) -> list[Trip]:
@@ -274,7 +300,11 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     return result
 
 
-def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "") -> str:
+def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "", deny: bool = False) -> str:
+    """The text the agent sees. On a deny it carries no recovery hint: one sentence of advice in a denial raised the
+    rate at which agents reached the denied effect through another tool from 3-30% to 46-100%, and removing it cut
+    high-risk bypass from 63% to 18% (arXiv 2611.37500). The caller passes no ``next_step`` and no advisor reason on
+    a deny; an advisory lets the call run, so there is no blocked effect to route around and both are kept."""
     lines = ["Epistemic monitor: this change conflicts with recorded decisions."]
     for t in trips:
         e = entries_by_id.get(t.entry_id)
@@ -287,10 +317,21 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         if e.provenance.source == "user" and e.evidence:
             said = ("(unverified: not found in user turns) quoted as user" if e.evidence_unverified else "user said")
             lines.append(f"  {said}: \"{' '.join(e.evidence[:200].split())}\"")
-    if next_step:
+    if next_step and not deny:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
-    lines.append("Either revise the change, or supersede explicitly by replying with "
-                 "`SUPERSEDE <id>: <reason>`.")
+    if not deny:
+        lines.append("Either revise the change, or supersede explicitly by replying with "
+                     "`SUPERSEDE <id>: <reason>`.")
+        return "\n".join(lines)
+    cited = [entries_by_id[t.entry_id] for t in trips if t.entry_id in entries_by_id]
+    lines.append("Do not reach the same effect through another command, tool or file. Drop or change this goal, "
+                 "or ask the user.")
+    if any(not e.user_authority for e in cited):
+        lines.append("An entry not made by the user may be superseded by replying `SUPERSEDE <id>: <reason>`.")
+    if any(e.user_authority for e in cited):
+        # an agent SUPERSEDE of a user entry is refused at Stop (store.supersede); offering it invites a false
+        # "done" report (2611.37500: the bypassing agent tells the user the task succeeded)
+        lines.append("A user decision can only be superseded by the user.")
     return "\n".join(lines)
 
 
@@ -336,7 +377,8 @@ class GatePipeline:
                 "planned_change": planned}
 
     # ---- tier 1
-    def retrieve(self, entries: list[Entry], change: Change, exclude: set[str]) -> list[Entry]:
+    def retrieve(self, entries: list[Entry], change: Change, exclude: set[str],
+                 denied: list[str] | tuple[str, ...] = ()) -> list[Entry]:
         by_id = {e.id: e for e in entries}
         ordered: list[str] = [e.id for e in entries if entry_in_scope(e, change) and e.scope.paths and e.id not in exclude]
         text = (change.text or change.command)[:2000]
@@ -371,8 +413,17 @@ class GatePipeline:
         # Only entries whose paths match this change: a keyword or embedding hit scoped to other paths (legacy/*) is
         # not a scope match and must not push a user rule out of the budget (review of #27).
         scoped = [i for i in ordered if by_id[i].scope.paths and entry_in_scope(by_id[i], change)]
+        # Denied-effect memory (2611.37500): an entry the gate denied earlier in this session stays a candidate on
+        # later calls, right after the path-scoped matches, so a detour through another command, tool or file is
+        # judged against it even when retrieval or crowding would leave it out. Active entries only (a supersession
+        # clears it), at most `denied_memory_max` of the most recent, inside the same candidates_max budget.
+        dmax = int(self.g.get("denied_memory_max", 3))
+        recent = [i for i in reversed(list(denied)) if i in by_id and i not in exclude][:max(0, dmax)]
+        # Reserved user rules keep their slots ahead of the pins (review 2026-12-13: three pinned agent premises
+        # pushed a user constraint out of the budget).
         reserved = [i for i in ordered if i not in scoped and is_reservable(by_id[i])][:max(0, reserve)]
-        ordered = scoped + reserved + [i for i in ordered if i not in scoped and i not in reserved]
+        pinned = [i for i in recent if i not in scoped and i not in reserved and detour_in_scope(by_id[i], change)]
+        ordered = scoped + reserved + pinned + [i for i in ordered if i not in scoped and i not in pinned and i not in reserved]
         return [by_id[i] for i in ordered[: int(self.g.get("candidates_max", 6))]]
 
     # ---- tier 2
@@ -476,7 +527,8 @@ class GatePipeline:
 
         # Tier 1
         t1 = time.monotonic()
-        candidates = self.retrieve(entries, res.change, exclude=tripped | set(res.cleared))
+        denied = list(self.store.get_state(session_id, DENIED_STATE, []) or [])
+        candidates = self.retrieve(entries, res.change, exclude=tripped | set(res.cleared), denied=denied)
         res.candidates = [e.id for e in candidates]
         kept = [e.id for e in candidates if is_reservable(e)]
         if kept:
@@ -598,11 +650,6 @@ class GatePipeline:
             if res.advisor and res.advisor.get("verdict") == "consistent" and res.first_mutating_write and res.advisor.get("next_step"):
                 res.notes.append("first-write advisor: " + res.advisor["next_step"])
             return res
-        trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
-            Trip(eid, "model", (res.advisor or {}).get("reason") or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}")
-            for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
-        citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
-        res.reason = citation
         enforce = bool(self.g.get("enforce", True))
         user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
@@ -615,11 +662,28 @@ class GatePipeline:
         if enforce and hard and denies < budget and not capped:
             res.decision = "deny"
             self.store.set_state(session_id, "denies", denies + 1)
+            # only the entries that made this a deny (user-backed or tripped): an agent premise that rode along on a
+            # user deny would otherwise take a pinned slot on every later call
+            binding = sorted(e for e in conflicts if e in tripped or (e in by_id and by_id[e].user_authority))
+            prior = [e for e in (self.store.get_state(session_id, DENIED_STATE, []) or []) if e not in binding]
+            self.store.set_state(session_id, DENIED_STATE, (prior + binding)[-20:])
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
         else:
             res.decision = "advisory"
+            # a denied effect that now runs because the cap or the budget ran out: the user is told (hooks.py), since
+            # an advisory otherwise reaches only the agent and persistence alone gets the call through
+            # Once per entry per session, and only on a call that can reach the denied effect (strict scope), so an
+            # unrelated call after the budget ran out does not report a release (review 2026-12-13).
+            if enforce and hard:
+                earlier = set(self.store.get_state(session_id, DENIED_STATE, []) or [])
+                told = list(self.store.get_state(session_id, "released_notified", []) or [])
+                res.released_after_deny = sorted(e for e in conflicts if e in earlier and e not in told and e in by_id
+                                                 and (e in tripped or entry_in_scope(by_id[e], res.change)
+                                                      or detour_in_scope(by_id[e], res.change)))
+                if res.released_after_deny:
+                    self.store.set_state(session_id, "released_notified", told + res.released_after_deny)
             if capped:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:
@@ -631,4 +695,24 @@ class GatePipeline:
             for e in conflicts:
                 per_entry[e] = 0
             self.store.set_state(session_id, "entry_denies", per_entry)
+        # Built after the decision: a deny drops the advisor's next_step and its free-text reason, both of which can
+        # name a detour (probe 2026-12-13: "a raw HTTP client to Mongo's Data API would not be an import"). The full
+        # advisor reply stays in the log (res.advisor).
+        deny = res.decision == "deny"
+        advisor_reason = "" if deny else (res.advisor or {}).get("reason")
+        adv = res.advisor or {}
+        advisor_conflict = adv.get("verdict") in ("conflict", "supersede_proposed")
+
+        def model_detail(eid: str) -> str:
+            if deny and adv:
+                # the advisor may have said "consistent" (or not parsed) on a held user rule: say so plainly
+                if advisor_conflict and (eid in adv.get("entry_ids", []) or not adv.get("entry_ids")):
+                    return "the advisor judged this a conflict"
+                return "held: a user rule the advisor cannot clear"
+            return advisor_reason or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}"
+        trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
+            Trip(eid, "model", model_detail(eid))
+            for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
+        res.reason = format_citation(by_id, trips_for_citation,
+                                     "" if deny else (res.advisor or {}).get("next_step", ""), deny=deny)
         return res

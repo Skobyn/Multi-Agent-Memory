@@ -211,4 +211,4 @@ def check(command: str, last_user_text: str | None, used: set[tuple[str, ...]] |
     return ("Epistemic monitor: this ledger command acts with the user's authority (`confirm`, `--user` or "
             "`--by user`), and the user's latest message does not contain this exact command (or it already ran). "
             "Only the user can grant that. Do not retry or rephrase it; ask them, and if they want it they can type "
-            f"`/ledger {shown}` themselves (or `SUPERSEDE <id>: <reason>` to change a decision)."), []
+            f"`/ledger {shown}` themselves."), []

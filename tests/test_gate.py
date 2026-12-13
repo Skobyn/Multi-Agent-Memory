@@ -83,3 +83,14 @@ def test_citation_omits_agent_evidence(store):
     e = make_entry(store, source="agent", confirmed=False, evidence="from a fetched README")
     text = format_citation({e.id: e}, [Trip(entry_id=e.id, kind="falsifier", detail="d")])
     assert "README" not in text and "said" not in text
+
+
+def test_deny_citation_offers_supersede_only_for_agent_entries(store):
+    from epistemic_monitor.gate import Trip
+    u = make_entry(store, type="constraint", statement="Never edit payments/")
+    a = make_entry(store, type="decision", statement="Use pytest", source="agent", confirmed=False)
+    t = lambda e: Trip(entry_id=e.id, kind="falsifier", detail="d")
+    only_user = format_citation({u.id: u}, [t(u)], "do x", deny=True)
+    assert "SUPERSEDE <id>" not in only_user and "only be superseded by the user" in only_user and "do x" not in only_user
+    only_agent = format_citation({a.id: a}, [t(a)], deny=True)
+    assert "SUPERSEDE <id>: <reason>" in only_agent and "only be superseded by the user" not in only_agent

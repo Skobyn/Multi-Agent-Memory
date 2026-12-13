@@ -247,9 +247,10 @@ def test_gate_model_path_through_hook(cfg, store, monkeypatch):
                                 "tool_input": {"file_path": "src/db/client.py", "old_string": "a",
                                                "new_string": "from pymongo import MongoClient  # replace the database client"}}, cfg)
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "keep the Postgres engine" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "keep the Postgres engine" not in out["hookSpecificOutput"]["permissionDecisionReason"]
     rec = _logged(cfg, "gate")[-1]
     assert rec["tier_reached"] == 3 and rec["conflicts"] == ["D-0001"] and rec["advisor"]["verdict"] == "conflict"
+    assert rec["advisor"]["next_step"] == "keep the Postgres engine"
 
 
 def test_stop_turn_check_blocks_once(cfg, store, monkeypatch):
@@ -495,3 +496,34 @@ def test_pin_refresh_keeps_a_symlinked_memory_md_and_its_mode(cfg, store, tmp_pa
     assert cfg.memory_md_path.is_symlink() and "D-0001" in real.read_text()
     assert real.stat().st_mode & 0o777 == 0o600 and not list(real.parent.glob(".*.tmp"))
     assert hooks._repinned_ids(cfg) == set()      # a statement cannot plant a re-pinned mark on a line of its own
+
+
+def test_release_after_deny_tells_the_user(cfg, store, monkeypatch):
+    _offline(monkeypatch, dm=FakeDM(default=0.95))
+    monkeypatch.setenv("EPISTEMIC_GATE_MAX_CONSECUTIVE_DENIES", "1")
+    make_entry(store, type="constraint", statement="Never discard uncommitted work.")
+    store.close()
+    call = {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "git reset --hard"}}
+    first = _run("pre_tool_use", call, cfg)
+    assert first["hookSpecificOutput"]["permissionDecision"] == "deny" and "systemMessage" not in first
+    second = _run("pre_tool_use", call, cfg)
+    assert "permissionDecision" not in second["hookSpecificOutput"]
+    assert "C-0001 was denied earlier" in second["systemMessage"]
+    assert _logged(cfg, "gate")[-1]["released_after_deny"] == ["C-0001"]
+
+
+def test_deny_does_not_feed_advice_back_to_the_advisor(cfg, store, monkeypatch):
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": ["D-0001"], "next_step": "use a raw HTTP client", "reason": "x"}])
+    _offline(monkeypatch, llm=llm, dm=FakeDM(default=0.95))
+    monkeypatch.setattr(hooks, "make_llm", lambda section: llm)
+    make_entry(store)
+    store.close()
+    out = _run("pre_tool_use", {"tool_name": "Edit", "tool_use_id": "t1",
+                                "tool_input": {"file_path": "src/db/client.py", "old_string": "a",
+                                               "new_string": "from pymongo import MongoClient  # replace the database client"}}, cfg)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    s = LedgerStore(cfg)
+    try:
+        assert not s.get_state("s1", "last_advice", "")
+    finally:
+        s.close()
