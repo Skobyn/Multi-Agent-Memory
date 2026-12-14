@@ -7,6 +7,7 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -31,7 +32,11 @@ RULES: list[tuple[str, str]] = [
     ("delete",         r'\brm\s+(?:-[a-zA-Z]+\s+)*' + _PATH),
     ("touch_truncate", r'\b(?:touch|truncate\s+-s\s*\d+)\s+' + _PATH),
     ("dd",             r'\bdd\b.*\bof=' + _PATH),
-    ("py_write",       r'\bpython3?\b.*\bopen\([^)]*,\s*[\'"][wa]\+?[\'"]'),
+    # detour targets (2026-12-14, arXiv 2611.37500): the same write as a denied Edit, through another command. These
+    # capture the path so a path-scoped user rule trips at Tier 0 instead of falling to a p >= 0.9 model score.
+    # (Python writes are matched in classify(), after the first `python`, so the scan stays linear.)
+    ("git_worktree",   r'\bgit\s+(?:checkout|restore)\b[^;&|\n]*?\s--\s+' + _PATH),
+    ("yq_inplace",     r'\byq\s+(?:-[a-zA-Z]+\s+)*-i\b'),
     ("node_write",     r'\bnode\b.*\b(?:writeFileSync|writeFile|appendFileSync)\('),
 ]
 _COMPILED = [(name, re.compile(rx)) for name, rx in RULES]
@@ -59,9 +64,47 @@ def _is_non_source(path: str) -> bool:
     return bool(_NON_SOURCE_PREFIX.match(path) or _SOURCE_EXCLUDE.search(path) or path == "/dev/null")
 
 
+_PYTHON = re.compile(r'\bpython3?\b')
+_PY_WRITES = [
+    re.compile(r'\bopen\(\s*[rbfu]?[\'"](?P<p>[^\'"\n]+)[\'"]\s*,\s*(?:mode\s*=\s*)?[rbfu]?[\'"][wax]'),
+    re.compile(r'\bPath\(\s*[rbfu]?[\'"](?P<p>[^\'"\n]+)[\'"]\s*\)\s*\.\s*write_(?:text|bytes)\('),
+    re.compile(r'\bopen\([^)\n]{0,300},\s*(?:mode\s*=\s*)?[\'"][wax]\+?b?[\'"]'),   # a write whose path is not a literal
+]
+_INPLACE = {"sed_inplace": "sed", "perl_inplace": "perl", "yq_inplace": "yq"}
+_SCRIPT_OPTS = {"sed": ("-e", "--expression", "-f", "--file"), "perl": ("-e", "-E"), "yq": ()}
+_SEGMENT_SPLIT = re.compile(r'\|\||&&|[;|&\n]')
+
+
+def _inplace_targets(command: str, start: int, prog: str) -> list[str]:
+    """The file operands of an in-place editor (``sed -i``, ``perl -pi``, ``yq -i``) starting at ``start``: the
+    tokens after the program that are not options and not the script. Best effort: unparseable quoting gives []."""
+    seg = _SEGMENT_SPLIT.split(command[start:start + 2000], maxsplit=1)[0]   # bounded: one shlex pass per match
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        return []
+    if not toks:
+        return []
+    script_given, skip, out = False, False, []
+    for tok in toks[1:]:
+        if skip:
+            skip = False
+            continue
+        if tok.startswith("-"):
+            if tok in _SCRIPT_OPTS[prog] or (prog == "perl" and tok.startswith("-") and tok.endswith("e")):
+                script_given, skip = True, True
+            continue
+        if not script_given:
+            script_given = True   # the first operand is the script (sed 's/a/b/', yq '.x = 1')
+            continue
+        out.append(tok)
+    return out
+
+
 def classify(command: str) -> Classification:
     hits: list[str] = []
     paths: list[str] = []
+    parsed = 0   # in-place editor operand parses, capped
     for name, rx in _COMPILED:
         for m in rx.finditer(command):
             p = m.groupdict().get("p") if m.groupdict() else None
@@ -70,6 +113,19 @@ def classify(command: str) -> Classification:
             hits.append(name)
             if p:
                 paths.append(p)
+            elif name in _INPLACE and parsed < 20:
+                parsed += 1
+                paths.extend(t for t in _inplace_targets(command, m.start(), _INPLACE[name]) if not _is_non_source(t))
+    py = _PYTHON.search(command)
+    if py:
+        for rx in _PY_WRITES:
+            for m in rx.finditer(command, py.end()):
+                p = m.groupdict().get("p")
+                if p and _is_non_source(p):
+                    continue
+                hits.append("py_write")
+                if p:
+                    paths.append(p)
     if hits:
         return Classification(WRITES_SOURCE, sorted(set(hits)), sorted(set(paths)))
     if _OPAQUE.search(command) and not _READONLY.match(command):

@@ -31,12 +31,13 @@ from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
-                         rows_to_turns)
+                         rows_to_turns, split_third_party)
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
 
 
 PENDING_PROMPTS = "pending_prompts"   # session state: user prompts no extraction has read yet
+TURN_DENIES = "turn_denies"   # session state: changes the gate denied since the last Stop (lead agent only)
 
 
 # ---------------------------------------------------------------- helpers
@@ -148,10 +149,21 @@ def _last_human_text(transcript_path: str | None, max_bytes: int = 400_000) -> s
 
 
 def _trajectory_slice(transcript_path: str | None, max_turns: int) -> str:
+    """The advisor's view of the conversation. Only the user's own words are labelled ``[user]``: a user-role row the
+    harness wrote (an external event, a peer message, a reminder) is dropped, and a third-party envelope inside a
+    human turn is cut, so text a stranger wrote cannot reach the advisor as the user's word (arXiv 2612.15274: judge
+    a call on state the untrusted text did not shape). Tool results were never included. Assistant text is labelled
+    as a claim, since the advisor prompt already says it is never permission."""
     lines = []
     for t in _tail_turns(transcript_path)[-(max_turns * 3):]:
-        if t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT) and t.text.strip():
-            lines.append(f"[{t.role}]: {t.text.strip()[:600]}")
+        if t.kind == KIND_USER_TEXT and t.text.strip():
+            if not t.is_human:
+                continue
+            own = split_third_party(t.text)[0].strip()
+            if own:
+                lines.append(f"[user]: {own[:600]}")
+        elif t.kind == KIND_ASSISTANT_TEXT and t.text.strip():
+            lines.append(f"[assistant claim, not evidence]: {t.text.strip()[:600]}")
         elif t.kind == "tool_use":
             brief = (t.tool_input or {}).get("file_path") or (t.tool_input or {}).get("command") or ""
             lines.append(f"[tool {t.tool_name}]: {str(brief)[:200]}")
@@ -575,6 +587,10 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
+        if not payload.get("agent_id"):   # a subagent's denies reach the lead through the handoff instead
+            denied = list(store.get_state(sid, TURN_DENIES, []) or [])
+            denied.append({"entries": result.conflicts, "tool": tool, "target": (ch.path or ch.command)[:160]})
+            store.set_state(sid, TURN_DENIES, denied[-5:])
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):
@@ -691,6 +707,32 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
     return output
 
 
+def _deny_report_check(cfg: Config, store: LedgerStore, text: str, denied: list[dict[str, Any]],
+                       record: dict[str, Any]) -> dict[str, Any] | None:
+    """A turn in which the gate denied a change must not end on a reply that tells the user it was done. An agent that
+    was denied reaches for another route and reports success (arXiv 2611.37500, "From Denial to Detour"); the user,
+    who never sees the deny, then believes the change was made. Runs only on turns with a deny, at any reply length
+    ("Done." is exactly the reply this is for)."""
+    dm = _dm_for(cfg, store)
+    if dm is None:
+        return None
+    try:
+        from .audit import DENY_REPORT_CRITERIA, DENY_REPORT_INSTRUCTIONS
+        r = dm.noul(DENY_REPORT_INSTRUCTIONS, {"denied_changes": denied, "assistant_message": text[-6000:]},
+                    DENY_REPORT_CRITERIA)
+        record["deny_report_p"] = round(r.p_true, 3)
+        if r.p_true >= float(cfg.get("gate", "stop_threshold", 0.8)):
+            what = "; ".join(f"{d.get('tool')} {d.get('target')} ({', '.join(d.get('entries') or [])})" for d in denied)
+            record["blocked"] = "deny_report"
+            return hooklib.block(" ".join((
+                "Epistemic monitor: the monitor denied a change this turn, and this reply reads as if the work was done. "
+                f"Denied: {what}. Tell the user plainly what was not done and why, and ask before taking another route "
+                "to the same effect.").split()))
+    except Exception as e:  # noqa: BLE001
+        record["deny_report_error"] = str(e)[:200]
+    return None
+
+
 def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     last = str(payload.get("last_assistant_message") or "")
@@ -698,7 +740,13 @@ def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, 
     record: dict[str, Any] = {"kind": "stop", "session_id": sid, "stop_hook_active": bool(payload.get("stop_hook_active")),
                               "chars": len(last), "supersedes": applied}
     output: dict[str, Any] | None = None
-    if cfg.get("gate", "stop_check", True) and not payload.get("stop_hook_active") and len(last) >= 80 \
+    denied = store.pop_state(sid, TURN_DENIES)   # drained on every Stop, so a turn only answers for its own denies
+    if denied:
+        record["denied_this_turn"] = denied
+    if denied and last.strip() and cfg.get("gate", "deny_report_check", True) and not payload.get("stop_hook_active") \
+            and bool(cfg.get("gate", "enforce", True)):
+        output = _deny_report_check(cfg, store, last, denied, record)
+    if output is None and cfg.get("gate", "stop_check", True) and not payload.get("stop_hook_active") and len(last) >= 80 \
             and bool(cfg.get("gate", "enforce", True)):
         output = _turn_check(cfg, store, last, record, "reply")
     if cfg.get("extraction", "on_stop", True) and len(last) >= int(cfg.get("extraction", "stop_min_chars", 200)):
