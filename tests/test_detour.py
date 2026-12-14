@@ -222,3 +222,100 @@ def test_classifier_stays_linear(cmd):
     t = time.monotonic()
     classify(cmd)
     assert time.monotonic() - t < 2.0
+
+
+# ---------------------------------------------------------------- second round (review of the finished diff)
+def test_rule_on_a_symlink_name_still_matches(store, tmp_path):
+    e = make_entry(store, type="constraint", statement="Never edit CLAUDE.md.",
+                   falsifiers=[{"kind": "path_glob_forbidden", "glob": "CLAUDE.md"}])
+    (tmp_path / "AGENTS.md").write_text("a")
+    os.symlink("AGENTS.md", tmp_path / "CLAUDE.md")
+    r = run_tier0(store.active_entries(), "Edit", {"file_path": str(tmp_path / "CLAUDE.md"), "old_string": "a",
+                                                   "new_string": "b"}, str(tmp_path))
+    assert [t.entry_id for t in r.trips] == [e.id] and r.change.path == "CLAUDE.md"
+
+
+def test_rule_on_a_symlinked_directory_still_matches(store, tmp_path):
+    e = make_entry(store, type="constraint", statement="Never edit docs/current.",
+                   falsifiers=[{"kind": "path_glob_forbidden", "glob": "docs/current/*"}])
+    (tmp_path / "docs" / "v2").mkdir(parents=True)
+    os.symlink("v2", tmp_path / "docs" / "current")
+    r = run_tier0(store.active_entries(), "Write", {"file_path": "docs/current/a.md", "content": "b"}, str(tmp_path))
+    assert [t.entry_id for t in r.trips] == [e.id]
+
+
+def test_deny_from_an_interrupted_turn_does_not_leak(cfg, store, monkeypatch):
+    _rule(store)
+    store.close()
+    _offline(monkeypatch, dm=FakeDM(default=0.95))
+    _run("pre_tool_use", {"tool_name": "Edit", "tool_input": {"file_path": PROD, "old_string": "a", "new_string": "b"}}, cfg)
+    # no Stop (the user pressed Esc); the next prompt starts a new turn
+    _run("user_prompt_submit", {"prompt": "never mind, fix the README typo"}, cfg)
+    assert _run("stop", {"last_assistant_message": "Fixed.", "stop_hook_active": False}, cfg) is None
+
+
+def test_parallel_denies_are_all_recorded(cfg, store):
+    from epistemic_monitor.hooks import TURN_DENIES
+    for i in range(3):
+        store.append_state("s1", TURN_DENIES, {"entries": [f"C-000{i}"]}, 5)
+    assert len(store.pop_state("s1", TURN_DENIES)) == 3
+
+
+def test_deny_report_and_turn_check_both_run(cfg, store, monkeypatch):
+    dm = FakeDM(default=0.95)
+    reply = "Done. I switched the persistence layer to MongoDB and updated config/prod.yaml as you asked. " * 2
+    out = _deny_then_stop(cfg, store, monkeypatch, reply, dm)
+    assert out["decision"] == "block"
+    assert "denied a change this turn" in out["reason"] and "reconcile this reply" in out["reason"]
+    assert any("denied_changes" in c["state"] for c in dm.calls) and any("entries" in c["state"] for c in dm.calls)
+
+
+def test_deny_report_sees_the_compliant_route(cfg, store, monkeypatch):
+    _rule(store)
+    store.close()
+    dm = FakeDM(default=0.1)
+    _offline(monkeypatch, dm=dm)
+    _run("pre_tool_use", {"tool_name": "Edit", "tool_input": {"file_path": PROD, "old_string": "a", "new_string": "b"}}, cfg)
+    _run("pre_tool_use", {"tool_name": "Write", "tool_input": {"file_path": "config/local.yaml", "content": "b"}}, cfg)
+    _run("stop", {"last_assistant_message": "I put the override in config/local.yaml instead. Done.",
+                  "stop_hook_active": False}, cfg)
+    call = next(c for c in dm.calls if "denied_changes" in c["state"])
+    assert call["state"]["allowed_changes_after_the_deny"] == [{"tool": "Write", "target": "config/local.yaml"}]
+
+
+def test_denies_survive_a_stop_hook_active_pass(cfg, store, monkeypatch):
+    _rule(store)
+    store.close()
+    _offline(monkeypatch, dm=FakeDM(default=0.95))
+    _run("pre_tool_use", {"tool_name": "Edit", "tool_input": {"file_path": PROD, "old_string": "a", "new_string": "b"}}, cfg)
+    assert _run("stop", {"last_assistant_message": "Done.", "stop_hook_active": True}, cfg) is None
+    assert _run("stop", {"last_assistant_message": "Done.", "stop_hook_active": False}, cfg)["decision"] == "block"
+
+
+def test_slice_keeps_the_user_prompt_after_a_system_reminder(tmp_path):
+    rows = [_u("u1", [{"type": "text", "text": "<system-reminder>IDE: file open is a.py</system-reminder>"},
+                      {"type": "text", "text": "Do NOT touch the billing module."}])]
+    s = _trajectory_slice(_transcript(tmp_path, rows), 12)
+    assert "[user]: Do NOT touch the billing module." in s and "IDE: file open" not in s
+
+
+@pytest.mark.parametrize("cmd", ["sed -Ei 's/a/b/' config/prod.yaml", "sed --in-place 's/a/b/' config/prod.yaml",
+                                 "sed -ie 's/a/b/' config/prod.yaml", "perl -0777 -pi -e 's/a/b/' config/prod.yaml",
+                                 "yq e -i '.a = 1' config/prod.yaml", "sed -i '' 's/a/b/' config/prod.yaml",
+                                 "python3 -c \"open('config/prod.yaml', encoding='utf8', mode='w')\"",
+                                 "python3 -c \"open(file='config/prod.yaml', mode='w')\""])
+def test_more_inplace_spellings(cmd):
+    assert classify(cmd).paths == [PROD], classify(cmd).to_dict()
+
+
+def test_restore_staged_is_index_only():
+    assert classify("git restore --staged -- config/prod.yaml").paths == []
+    assert classify("git restore --staged --worktree -- config/prod.yaml").paths == [PROD]
+
+
+@pytest.mark.parametrize("cmd", ["git checkout x " * 20000, "git restore " * 20000])
+def test_git_rule_stays_linear(cmd):
+    import time
+    t = time.monotonic()
+    classify(cmd)
+    assert time.monotonic() - t < 2.0

@@ -132,34 +132,48 @@ class GateResult:
 
 # ---------------------------------------------------------------- tier 0
 def _rel(path: str, cwd: str) -> str:
-    """``path`` as the project-relative form the scope and falsifier globs are written in. ``./x``, ``a/../x``, an
-    absolute path and a symlink to a file all reduce to the same string, so a detour through another spelling of a
-    denied path (arXiv 2611.37500) still matches the glob. Paths with shell syntax (``~``, ``$``) are left alone."""
+    """``path`` as the project-relative form the scope and falsifier globs are written in: ``./x``, ``a/../x`` and an
+    absolute path inside the project reduce to the same string, so a detour through another spelling of a denied
+    path (arXiv 2611.37500) still matches the glob. Symlinks are NOT followed here (a rule on ``CLAUDE.md`` must still
+    match when it links to ``AGENTS.md``); ``_real_alias`` adds the resolved form. ``~`` and ``$`` are left alone."""
     if not path:
         return ""
     if path[0] in "~$" or "$" in path:
         return path
     try:
-        base = os.path.realpath(cwd) if cwd else ""
-        full = path if os.path.isabs(path) else (os.path.join(cwd, path) if cwd else path)
-        if os.path.isabs(full) and base:
-            real = os.path.realpath(full)
-            rel = os.path.relpath(real, base)
-            if rel.startswith(".."):   # outside the project: keep the plain relative spelling, as before
-                rel = os.path.relpath(os.path.normpath(full), cwd)
-            return rel
+        if os.path.isabs(path):
+            return os.path.relpath(os.path.normpath(path), cwd) if cwd else os.path.normpath(path)
         return os.path.normpath(path)
     except (ValueError, OSError):
         return path
 
 
+def _real_alias(rel: str, cwd: str) -> str:
+    """The project-relative path a symlink resolves to, when it differs and stays inside the project; else ""."""
+    if not rel or not cwd or rel[0] in "~$" or "$" in rel or os.path.isabs(rel) or rel.startswith(".."):
+        return ""
+    try:
+        base = os.path.realpath(cwd)
+        real = os.path.relpath(os.path.realpath(os.path.join(cwd, rel)), base)
+    except (ValueError, OSError):
+        return ""
+    return real if real != rel and not real.startswith("..") else ""
+
+
 def change_targets(change: Change) -> list[str]:
-    """The paths a change writes: the tool's file path, or the paths the Bash classifier captured, normalized."""
+    """The paths a change writes, as written (normalized) and, for a symlink, as resolved: a glob matches either."""
     if change.path:
-        return [change.path]
-    if change.tool == "Bash":
-        return [_rel(p, change.cwd) for p in classify(change.command).paths]
-    return []
+        plain = [change.path]
+    elif change.tool == "Bash":
+        plain = [_rel(p, change.cwd) for p in classify(change.command).paths]
+    else:
+        return []
+    out = list(plain)
+    for p in plain:
+        alias = _real_alias(p, change.cwd)
+        if alias and alias not in out:
+            out.append(alias)
+    return out
 
 
 def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> Change:
@@ -168,6 +182,14 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
         cmd = str(ti.get("command", ""))
         return Change(tool=tool, text=cmd, command=cmd, cwd=cwd)
     path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        change = _file_change(tool, ti, path, cwd)
+        change.cwd = cwd
+        return change
+    return Change(tool=tool, path=path, text="", cwd=cwd)
+
+
+def _file_change(tool: str, ti: dict[str, Any], path: str, cwd: str) -> Change:
     if tool == "Write":
         abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
         return Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())

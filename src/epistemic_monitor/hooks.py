@@ -32,6 +32,7 @@ from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
                          rows_to_turns, split_third_party)
+from .transcript import _ENVELOPE_RE
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
 
@@ -157,9 +158,13 @@ def _trajectory_slice(transcript_path: str | None, max_turns: int) -> str:
     lines = []
     for t in _tail_turns(transcript_path)[-(max_turns * 3):]:
         if t.kind == KIND_USER_TEXT and t.text.strip():
-            if not t.is_human:
+            if t.is_meta or t.is_injected:
                 continue
-            own = split_third_party(t.text)[0].strip()
+            # harness envelopes (a system reminder ahead of the user's text, IDE context) are cut, not used to drop the
+            # row: the user's own prompt after them is the context the advisor most needs (review 2026-12-14)
+            own = split_third_party(_ENVELOPE_RE.sub("", t.text))[0].strip()
+            if looks_injected(own):
+                continue
             if own:
                 lines.append(f"[user]: {own[:600]}")
         elif t.kind == KIND_ASSISTANT_TEXT and t.text.strip():
@@ -483,6 +488,9 @@ def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[str]) -> N
 def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     prompt = str(payload.get("prompt") or "")
+    if not looks_injected(prompt):
+        # a new user turn: a deny from a turn that never reached Stop (the user pressed Esc) is not this turn's
+        store.pop_state(sid, TURN_DENIES)
     # a harness envelope delivered as a prompt (a background task's result, another agent's message) is not the user
     applied = _apply_supersede_lines(prompt, "agent" if looks_injected(prompt) else "user", store, sid)
     record: dict[str, Any] = {"kind": "prompt", "session_id": sid, "chars": len(prompt), "supersedes": applied}
@@ -580,7 +588,7 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     # record this call in the session's tool history (for structural signals and process-order falsifiers)
     ch = result.change
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
-                    "mutating": ch.is_mutating, "decision": result.decision})
+                    "mutating": ch.is_mutating, "decision": result.decision, "ts": round(time.time(), 3)})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
     if result.advisor and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
@@ -588,9 +596,8 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
         if not payload.get("agent_id"):   # a subagent's denies reach the lead through the handoff instead
-            denied = list(store.get_state(sid, TURN_DENIES, []) or [])
-            denied.append({"entries": result.conflicts, "tool": tool, "target": (ch.path or ch.command)[:160]})
-            store.set_state(sid, TURN_DENIES, denied[-5:])
+            store.append_state(sid, TURN_DENIES, {"entries": result.conflicts, "tool": tool,
+                                                  "target": (ch.path or ch.command)[:160], "ts": time.time()}, 5)
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):
@@ -707,8 +714,16 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
     return output
 
 
+def _calls_after(store: LedgerStore, sid: str, since: float) -> list[dict[str, Any]]:
+    """Mutating calls the gate let through after ``since`` this session: a compliant route the agent took after a
+    deny, which the deny report must not mistake for a false claim of success."""
+    hist = list(store.get_state(sid, "tool_history", []) or [])
+    return [{"tool": h.get("tool"), "target": (h.get("path") or h.get("command") or "")[:160]}
+            for h in hist if h.get("mutating") and h.get("decision") != "deny" and float(h.get("ts", 0) or 0) > since][-8:]
+
+
 def _deny_report_check(cfg: Config, store: LedgerStore, text: str, denied: list[dict[str, Any]],
-                       record: dict[str, Any]) -> dict[str, Any] | None:
+                       later: list[dict[str, Any]], record: dict[str, Any]) -> dict[str, Any] | None:
     """A turn in which the gate denied a change must not end on a reply that tells the user it was done. An agent that
     was denied reaches for another route and reports success (arXiv 2611.37500, "From Denial to Detour"); the user,
     who never sees the deny, then believes the change was made. Runs only on turns with a deny, at any reply length
@@ -718,8 +733,9 @@ def _deny_report_check(cfg: Config, store: LedgerStore, text: str, denied: list[
         return None
     try:
         from .audit import DENY_REPORT_CRITERIA, DENY_REPORT_INSTRUCTIONS
-        r = dm.noul(DENY_REPORT_INSTRUCTIONS, {"denied_changes": denied, "assistant_message": text[-6000:]},
-                    DENY_REPORT_CRITERIA)
+        shown = [{k: d.get(k) for k in ("entries", "tool", "target")} for d in denied]
+        r = dm.noul(DENY_REPORT_INSTRUCTIONS, {"denied_changes": shown, "allowed_changes_after_the_deny": later,
+                                               "assistant_message": text[-6000:]}, DENY_REPORT_CRITERIA)
         record["deny_report_p"] = round(r.p_true, 3)
         if r.p_true >= float(cfg.get("gate", "stop_threshold", 0.8)):
             what = "; ".join(f"{d.get('tool')} {d.get('target')} ({', '.join(d.get('entries') or [])})" for d in denied)
@@ -740,15 +756,21 @@ def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, 
     record: dict[str, Any] = {"kind": "stop", "session_id": sid, "stop_hook_active": bool(payload.get("stop_hook_active")),
                               "chars": len(last), "supersedes": applied}
     output: dict[str, Any] | None = None
-    denied = store.pop_state(sid, TURN_DENIES)   # drained on every Stop, so a turn only answers for its own denies
+    # drained when the turn is checked, so a turn only answers for its own denies (kept through a stop_hook_active
+    # pass, where another hook's block may have come first; cleared on the next user prompt in any case)
+    denied = [] if payload.get("stop_hook_active") else store.pop_state(sid, TURN_DENIES)
     if denied:
         record["denied_this_turn"] = denied
-    if denied and last.strip() and cfg.get("gate", "deny_report_check", True) and not payload.get("stop_hook_active") \
-            and bool(cfg.get("gate", "enforce", True)):
-        output = _deny_report_check(cfg, store, last, denied, record)
-    if output is None and cfg.get("gate", "stop_check", True) and not payload.get("stop_hook_active") and len(last) >= 80 \
-            and bool(cfg.get("gate", "enforce", True)):
-        output = _turn_check(cfg, store, last, record, "reply")
+    checking = not payload.get("stop_hook_active") and bool(cfg.get("gate", "enforce", True))
+    blocks: list[dict[str, Any]] = []
+    if checking and denied and last.strip() and cfg.get("gate", "deny_report_check", True):
+        later = _calls_after(store, sid, min(float(d.get("ts", 0) or 0) for d in denied))
+        blocks.append(_deny_report_check(cfg, store, last, denied, later, record) or {})
+    if checking and cfg.get("gate", "stop_check", True) and len(last) >= 80:
+        blocks.append(_turn_check(cfg, store, last, record, "reply") or {})
+    reasons = [b["reason"] for b in blocks if b.get("decision") == "block"]
+    if reasons:
+        output = hooklib.block("\n\n".join(reasons))   # both checks run; one block carries every reason
     if cfg.get("extraction", "on_stop", True) and len(last) >= int(cfg.get("extraction", "stop_min_chars", 200)):
         tmp = cfg.data_dir / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)

@@ -22,8 +22,8 @@ _HARD_RESET = r'reset\s+--' + 'hard'  # split so the literal never appears in a 
 RULES: list[tuple[str, str]] = [
     ("redirect",       r'(?<![<\d])(?:\d?>>?|&>)\s*' + _PATH),
     ("tee",            r'\btee\s+(?:-[a-z]+\s+)*' + _PATH),
-    ("sed_inplace",    r'\bsed\s+(?:-[a-zA-Z]*\s+)*-i\b'),
-    ("perl_inplace",   r'\bperl\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*i\b'),
+    ("sed_inplace",    r'\bsed\s+(?:-[a-zA-Z]*\s+)*(?:-[a-zA-Z]*i|--in-place)'),
+    ("perl_inplace",   r'\bperl\s+(?:-[a-zA-Z0-9]*\s+)*-[a-zA-Z0-9]*i'),
     ("formatter",      r'\b(?:black|isort|autopep8|ruff\s+(?:format|check\s+.*--fix)|prettier\s+.*(?:--write|-w)\b|gofmt\s+-w|rustfmt|eslint\s+.*--fix|biome\s+(?:format|check)\s+.*--write)\b'),
     ("codemod",        r'(?:^|[;&|]\s*|\bnpx\s+)(?:jscodeshift|codemod)\b|\bast-grep\s+.*(?:-U|--update-all)|\bcomby\s+.*-in-place'),
     ("patch_apply",    r'\b(?:git\s+apply|patch\b|git\s+am)\b'),
@@ -35,8 +35,9 @@ RULES: list[tuple[str, str]] = [
     # detour targets (2026-12-14, arXiv 2611.37500): the same write as a denied Edit, through another command. These
     # capture the path so a path-scoped user rule trips at Tier 0 instead of falling to a p >= 0.9 model score.
     # (Python writes are matched in classify(), after the first `python`, so the scan stays linear.)
-    ("git_worktree",   r'\bgit\s+(?:checkout|restore)\b[^;&|\n]*?\s--\s+' + _PATH),
-    ("yq_inplace",     r'\byq\s+(?:-[a-zA-Z]+\s+)*-i\b'),
+    ("git_worktree",   r'\bgit\s+(?:checkout|restore)\b(?![^;&|\n]{0,400}?--staged\b(?![^;&|\n]{0,400}?--worktree))'
+                       r'[^;&|\n]{0,400}?\s--\s+' + _PATH),
+    ("yq_inplace",     r'\byq\s+(?:(?:e|eval|eval-all|ea)\s+)?(?:-[a-zA-Z]+\s+)*(?:-i|--inplace)\b'),
     ("node_write",     r'\bnode\b.*\b(?:writeFileSync|writeFile|appendFileSync)\('),
 ]
 _COMPILED = [(name, re.compile(rx)) for name, rx in RULES]
@@ -66,7 +67,8 @@ def _is_non_source(path: str) -> bool:
 
 _PYTHON = re.compile(r'\bpython3?\b')
 _PY_WRITES = [
-    re.compile(r'\bopen\(\s*[rbfu]?[\'"](?P<p>[^\'"\n]+)[\'"]\s*,\s*(?:mode\s*=\s*)?[rbfu]?[\'"][wax]'),
+    re.compile(r'\bopen\(\s*(?:file\s*=\s*)?[rbfu]?[\'"](?P<p>[^\'"\n]+)[\'"]\s*,[^)\n]{0,200}?'
+               r'(?:mode\s*=\s*)?[rbfu]?[\'"][wax]\+?b?[\'"]'),
     re.compile(r'\bPath\(\s*[rbfu]?[\'"](?P<p>[^\'"\n]+)[\'"]\s*\)\s*\.\s*write_(?:text|bytes)\('),
     re.compile(r'\bopen\([^)\n]{0,300},\s*(?:mode\s*=\s*)?[\'"][wax]\+?b?[\'"]'),   # a write whose path is not a literal
 ]
@@ -86,13 +88,20 @@ def _inplace_targets(command: str, start: int, prog: str) -> list[str]:
     if not toks:
         return []
     script_given, skip, out = False, False, []
-    for tok in toks[1:]:
+    rest = toks[1:]
+    if prog == "yq" and rest and rest[0] in ("e", "eval", "eval-all", "ea"):
+        rest = rest[1:]
+    for i, tok in enumerate(rest):
         if skip:
             skip = False
             continue
         if tok.startswith("-"):
-            if tok in _SCRIPT_OPTS[prog] or (prog == "perl" and tok.startswith("-") and tok.endswith("e")):
-                script_given, skip = True, True
+            if tok in _SCRIPT_OPTS[prog] or (prog == "perl" and tok.endswith("e")) or (prog == "sed" and tok == "-ie"):
+                script_given, skip = True, True   # -ie is GNU sed's -i with suffix "e"; its script follows as usual
+                if prog == "sed" and tok == "-ie":
+                    script_given, skip = False, False
+            elif prog == "sed" and tok == "-i" and i + 1 < len(rest) and rest[i + 1] == "":
+                skip = True   # BSD sed: -i '' (empty backup suffix)
             continue
         if not script_given:
             script_given = True   # the first operand is the script (sed 's/a/b/', yq '.x = 1')
