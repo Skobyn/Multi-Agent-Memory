@@ -876,3 +876,20 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-14): detours after a deny, the advisor's view
+
+From `docs/RESEARCH-2026-12-14.md` (2611.37500, 2612.15274):
+
+- **Bash classifier.** It captures the target paths of `sed -i`, `perl -pi`, `yq -i`, Python
+  `open(...,'w')` / `Path(...).write_text`, and `git checkout|restore -- <path>`.
+- **Path normalization.** Write/Edit paths and Bash target paths are normalized (`./`, `..`, absolute paths inside
+  the project, symlinks) before scope and `path_glob_forbidden` checks. A denied write therefore trips Tier 0
+  again when it comes back through another command or another spelling of the path.
+- **Deny text.** A deny carries the advisor's `next_step` only when the advisor found that conflict. It always
+  says the same change through another route is the same conflict.
+- **Stop after a deny.** Lead-agent denies are kept until the next Stop. On a turn with a deny, one decision-model
+  call asks whether the reply reports the work as done without saying it was blocked, and if so blocks once
+  (`gate.deny_report_check`).
+- **The advisor's view.** The trajectory slice drops non-human user-role rows, cuts third-party envelopes, and
+  labels assistant text as a claim.

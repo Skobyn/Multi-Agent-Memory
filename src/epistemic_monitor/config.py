@@ -65,6 +65,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "first_write_advisor": True,
         "stop_check": True,
         "stop_threshold": 0.8,
+        "deny_report_check": True,   # Stop: a turn with a deny must not end on a reply that reads as if the change was made
         "subagent_check": True,
         "advisor_slice_turns": 12,
         "history_max": 60,
