@@ -876,3 +876,16 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-15): Bash write targets, hint-safe denies, briefing-only conflicts
+
+From `docs/RESEARCH-2026-12-15.md` (2611.37500, 2612.00080, 2612.09551). `classify` now names the files written by
+rules whose regex has no target (sed/perl in-place, formatters, codemods, `git checkout -- <paths>`/`restore`,
+write-mode `open(`, `writeFileSync(`): the path-like arguments of the matching segment, split outside quotes, with
+scripts, option values, redirections and check-only formatter runs excluded. `Change.targets` holds them relative to
+cwd for `entry_in_scope` and `path_glob_forbidden`, so a denied Edit redone as `sed -i` is checked against the same
+entry. The advisor's `next_step` may only revise the change or point to supersede/ask, never another route to the
+same effect, and the deny citation says the rule covers the effect whatever the tool. In the first-write briefing,
+an advisor conflict with no Tier 0 trip, no Tier 2 flag and no path-scope match is cited but advisory
+(`GateResult.briefing_only`). A late-session restatement of the hard tier at prompt time is specified, off by
+default, pending a bench arm.
