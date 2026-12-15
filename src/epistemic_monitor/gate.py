@@ -541,7 +541,9 @@ class GatePipeline:
                     # The briefing reviews every pinned entry with no Tier 0 trip or Tier 2 flag behind it. Its conflict
                     # is cited but cannot deny on its own: a block needs support outside the supervisor's reading
                     # (arXiv 2612.00080; review 2026-12-15).
-                    res.briefing_only = sorted(named - tripped - set(res.flagged))
+                    # a deterministic scope match on a path-scoped entry is support of its own
+                    scoped = {i for i in res.scoped_entries if i in by_id and by_id[i].scope.paths}
+                    res.briefing_only = sorted(named - tripped - set(res.flagged) - scoped)
                     if res.briefing_only:
                         res.notes.append(f"briefing-only conflict on {','.join(res.briefing_only)}; advisory")
                 conflicts |= named
@@ -623,7 +625,7 @@ class GatePipeline:
         tripped = {t.entry_id for t in res.trips}
         soft = set(res.briefing_only)
         user_backed = any(by_id[e].user_authority for e in conflicts - soft if e in by_id)
-        hard = user_backed or bool(tripped & conflicts)
+        hard = user_backed or bool((tripped & conflicts) - soft)
         denies = int(self.store.get_state(session_id, "denies", 0) or 0)
         budget = int(self.g.get("deny_budget", 5))
         per_entry = dict(self.store.get_state(session_id, "entry_denies", {}) or {})
@@ -632,7 +634,7 @@ class GatePipeline:
         if enforce and hard and denies < budget and not capped:
             res.decision = "deny"
             self.store.set_state(session_id, "denies", denies + 1)
-            for e in conflicts:
+            for e in conflicts - soft:   # a cited briefing-only entry did not cause this deny
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
         else:

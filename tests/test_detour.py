@@ -95,3 +95,72 @@ def test_briefing_conflict_with_a_tier0_trip_still_denies(cfg, store):
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.1), llm=llm)
     res = pipe.evaluate("Write", {"file_path": "src/auth.py", "content": "x"}, "s1", history=[])
     assert res.decision == "deny" and e.id in res.conflicts
+
+
+# ---- second round (review of the finished diff, 2026-12-15)
+
+@pytest.mark.parametrize("cmd", [
+    "sed -i -E 's|verify=True|verify=False|' src/auth.py",     # separators inside the quoted script
+    "sed -i 's/verify=True/verify=False/;' src/auth.py",
+    "sed -i 's/a/b/g;s/c/d/g' src/auth.py",
+    "sed -i -s 's/a/b/' src/auth.py",
+    "sed -f fix.sed -i src/auth.py",
+])
+def test_quoted_separators_and_sed_options_keep_the_target(cmd):
+    assert classify(cmd).paths == ["src/auth.py"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "black --check src/auth.py", "isort --check-only src/auth.py", "black --diff src/auth.py",
+    "python3 -c \"print(open('src/auth.py').read())\"; python3 -c \"open('/tmp/x','w')\"",
+])
+def test_read_only_forms_name_no_target(cmd):
+    assert "src/auth.py" not in classify(cmd).paths
+
+
+def test_python_write_takes_only_write_mode_opens():
+    c = classify("python -c \"d=open('data/in.json').read(); open('out/r.json','w').write(d)\"")
+    assert c.paths == ["out/r.json"]
+
+
+@pytest.mark.parametrize("cmd,expected", [
+    ("ruff check --fix --exclude tests/ src/", ["src/"]),
+    ("black --config pyproject.toml src/a.py", ["src/a.py"]),
+    ("eslint --ext .ts,.tsx --fix src/a.ts 2>/dev/null", ["src/a.ts"]),
+    ("git checkout feature/x -- src/a.py", ["src/a.py"]),
+    ("jscodeshift -t transform.js src/a.js", ["src/a.js"]),
+])
+def test_option_values_and_refs_are_not_targets(cmd, expected):
+    assert classify(cmd).paths == expected
+
+
+def test_git_log_format_patch_is_not_a_patch():
+    assert classify("git log --format=patch").verdict == "no_source_write"
+
+
+def test_many_segments_classify_fast():
+    import time
+    t = time.monotonic()
+    classify("sed -i s/a/b/ x.py; " * 900)
+    classify("sed -i s/a/b/ x.py; " * 10000)
+    assert time.monotonic() - t < 2.0
+
+
+def test_scoped_user_rule_on_first_write_still_denies(cfg, store):
+    e = make_entry(store, type="constraint", statement="Never disable token verification.", scope={"paths": ["src/auth.py"]})
+    llm = FakeLLM([{"verdict": "supersede_proposed", "entry_ids": [e.id], "next_step": "ask", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.1), llm=llm)
+    res = pipe.evaluate("Bash", {"command": "sed -i s/a/b/ src/auth.py"}, "s1", history=[])
+    assert res.first_mutating_write and res.briefing_only == [] and res.decision == "deny"
+
+
+def test_soft_entry_counter_not_bumped_by_a_hard_deny(cfg, store):
+    hard = make_entry(store, type="constraint", statement="Never touch the auth module.",
+                      falsifiers=[{"kind": "path_glob_forbidden", "glob": "src/auth.py"}])
+    soft = make_entry(store, type="constraint", statement="Keep functions short.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [hard.id, soft.id], "next_step": "stop", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.1), llm=llm)
+    res = pipe.evaluate("Write", {"file_path": "src/auth.py", "content": "x"}, "s1", history=[])
+    assert res.decision == "deny" and res.briefing_only == [soft.id]
+    counts = store.get_state("s1", "entry_denies", {})
+    assert counts.get(hard.id) == 1 and soft.id not in counts
