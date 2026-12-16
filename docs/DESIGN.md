@@ -886,7 +886,9 @@ compliant action. Trip details for `diff_regex_forbidden`, `command_regex_forbid
 shown without the pattern or glob (the gate log keeps the full detail). Required-step details are shown in full,
 because they name the compliant route. The Bash classifier gives a path to `sed -i`, `perl -i`,
 `git checkout -- <f>`, `git restore <f>`, and to string-literal writes (`open(f,'w')`, `Path(f).write_text`,
-`writeFileSync`, `File.write`) anywhere in a command, heredoc bodies included. An entry scoped to the file-edit
+`writeFileSync`, `File.write`) in an interpreter's `-c`/`-e` argument or in a heredoc body fed to an interpreter.
+These rules read the quote-aware shell words of each simple command, so quoted text is never a command or an
+operand. An entry scoped to the file-edit
 tools also covers a Bash call that writes source. The Stop and SubagentStop turn checks list user entries with a
 standing deny first, then by `authority_order`, before the 25-entry cut. Before this change the list was in id
 order, which dropped the newest decisions and every process entry.

@@ -116,3 +116,35 @@ def test_turn_check_lists_denied_and_process_entries_past_25(cfg, store, monkeyp
                   "stop_hook_active": False}, cfg)
     listed = [x["id"] for x in dm.calls[-1]["state"]["entries"]]
     assert len(listed) == 25 and listed[0] == late.id and proc.id in listed
+
+
+# ---- second round (diff review 2026-12-16): quoted text is never a command or an operand
+@pytest.mark.parametrize("cmd", [
+    "sed -n 's/foo -i bar/x/p' vendor/x.py",
+    "awk '{print}' f | sed 's/ -i/ x/'",
+    "perl -ne 'print if / -i/' src/a.py",
+    "perl -ne print -- -i.txt",
+    "sed -e s/x/y/ -- -i",
+    "git commit -m 'use sed -i to fix vendor/x.py'",
+    "echo 'sed -i s/a/b/ vendor/x.py'",
+    "grep -rn \"open('vendor/x.py', 'w')\" .",
+    "cat <<'EOF'\nPath('vendor/x.py').write_text('x')\nEOF",
+    "echo \"Path('src/a.py').write_text('x')\"",
+    "git log --grep \"writeFileSync('src/a.js'\"",
+])
+def test_quoted_mentions_are_not_writes(cmd):
+    assert classify(cmd).verdict != WRITES_SOURCE, classify(cmd).to_dict()
+
+
+@pytest.mark.parametrize("cmd,paths", [
+    ("sed -i 's/a/b/;s/c/d/' vendor/x.py", ["vendor/x.py"]),
+    ("sed -i 's/a|b/c/' vendor/x.py", ["vendor/x.py"]),
+    ("sed -i '' s/a/b/ vendor/x.py", ["vendor/x.py"]),
+    ("git restore --staged src/a.py", []),
+    ("git restore -s HEAD~1 src/a.py", ["src/a.py"]),
+    ("find . -exec sed -i 's/a/b/' {} +", []),
+    ("sudo sed -i s/a/b/ src/s.py", ["src/s.py"]),
+    ("bash <<EOF\nsed -i s/a/b/ src/q.py\nEOF", ["src/q.py"]),
+])
+def test_operand_paths(cmd, paths):
+    assert classify(cmd).paths == paths, classify(cmd).to_dict()
