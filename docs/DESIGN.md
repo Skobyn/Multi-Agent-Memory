@@ -876,3 +876,18 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-16): no detour hints, and detours reach the same entry
+
+From `docs/RESEARCH-2026-12-16.md` (2611.37500, 2612.09551). The deny reason says that getting the same effect
+another way (another tool, a shell command or script, a subagent) is the same conflict, and that if the effect is
+needed the agent should ask the user or supersede. The advisor is told that a conflict's `next_step` must be a
+compliant action. Trip details for `diff_regex_forbidden`, `command_regex_forbidden` and `path_glob_forbidden` are
+shown without the pattern or glob (the gate log keeps the full detail). Required-step details are shown in full,
+because they name the compliant route. The Bash classifier gives a path to `sed -i`, `perl -i`,
+`git checkout -- <f>`, `git restore <f>`, and to string-literal writes (`open(f,'w')`, `Path(f).write_text`,
+`writeFileSync`, `File.write`) anywhere in a command, heredoc bodies included. An entry scoped to the file-edit
+tools also covers a Bash call that writes source. The Stop and SubagentStop turn checks list user entries with a
+standing deny first, then by `authority_order`, before the 25-entry cut. Before this change the list was in id
+order, which dropped the newest decisions and every process entry.
+
