@@ -229,6 +229,14 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
     if not active:
         record["turn_check_skipped"] = "no user-made entries"
         return None
+    # Only the first 25 are listed. active_entries() is sorted by id, which dropped the newest decisions and every
+    # process (R-) entry once a ledger had more than 25 user rules. Entries whose last gate decision was a deny come
+    # first (the reply most likely to contradict one reports a denied task as done, arXiv 2611.37500), then the gate's
+    # authority order (review 2026-12-16).
+    from .gate import authority_order
+    denied = {k for k, v in dict(store.get_state(str(record.get("session_id") or ""), "entry_denies", {}) or {}).items()
+              if int(v or 0) > 0}
+    active = sorted(authority_order(active), key=lambda e: 0 if e.id in denied else 1)
     dm = _dm_for(cfg, store)
     if dm is None:
         return None

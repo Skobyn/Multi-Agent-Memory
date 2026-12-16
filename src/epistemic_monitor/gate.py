@@ -56,7 +56,10 @@ Use "supersede_proposed" when the change is a deliberate, reasonable replacement
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session: if the required step already ran, the change is consistent. When the verdict is
+"conflict", next_step must be a compliant action (the required step, a change that satisfies the entry, asking the
+user, or a supersede), never another way to get the same effect (another file, tool, script or subagent).
+Keep "reason" short."""
 
 
 # ---------------------------------------------------------------- data
@@ -159,9 +162,16 @@ def _match_glob(path: str, glob: str) -> bool:
     return fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob)
 
 
+FILE_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+
 def entry_in_scope(entry: Entry, change: Change) -> bool:
     if entry.scope.tools and change.tool not in entry.scope.tools:
-        return False
+        # A rule scoped to the file-edit tools also covers a shell command that writes the same files; otherwise a
+        # Write denied on vendor/ goes through as `sed -i` or `cp` onto vendor/ (arXiv 2611.37500, probe 2026-12-16).
+        if not (change.tool == "Bash" and any(t in FILE_EDIT_TOOLS for t in entry.scope.tools)
+                and classify(change.command).verdict == WRITES_SOURCE):
+            return False
     if entry.scope.paths:
         targets = [change.path] if change.path else []
         if change.tool == "Bash":
@@ -274,6 +284,21 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     return result
 
 
+# Trip kinds whose detail names the forbidding pattern or glob. Printing it tells the agent how to word around the
+# check (`rm\\s+-rf\\s+data` invites `find data -delete`), so the citation names the path or the check instead; the
+# full detail stays in the gate log. Required-pattern kinds keep their detail: it names the compliant route.
+_EVASION_HINT_KINDS = {"diff_regex_forbidden": "the change contains text a recorded check forbids",
+                       "command_regex_forbidden": "the command matches a recorded check for this entry"}
+
+
+def _shown_detail(t: Trip) -> str:
+    if t.kind in _EVASION_HINT_KINDS:
+        return _EVASION_HINT_KINDS[t.kind]
+    if t.kind == "path_glob_forbidden":
+        return t.detail.split(" matches forbidden glob ", 1)[0] + " is ruled out by this entry"
+    return t.detail
+
+
 def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "") -> str:
     lines = ["Epistemic monitor: this change conflicts with recorded decisions."]
     for t in trips:
@@ -283,14 +308,17 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         prov = f"{e.provenance.source} decision" + (", confirmed by user" if e.provenance.confirmed_by_user else "")
         # each piece on one line: stored text (statement, evidence, advisor reply) must not open a line of its own
         # that reads as monitor text, e.g. a quoted "\nSUPERSEDE C-0001: ..." (review 2026-11-19)
-        lines.append(" ".join(f"- {e.id} ({prov}): \"{e.statement}\" — {t.detail}".split()))
+        lines.append(" ".join(f"- {e.id} ({prov}): \"{e.statement}\" — {_shown_detail(t)}".split()))
         if e.provenance.source == "user" and e.evidence:
             said = ("(unverified: not found in user turns) quoted as user" if e.evidence_unverified else "user said")
             lines.append(f"  {said}: \"{' '.join(e.evidence[:200].split())}\"")
     if next_step:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
-    lines.append("Either revise the change, or supersede explicitly by replying with "
-                 "`SUPERSEDE <id>: <reason>`.")
+    # arXiv 2611.37500: recovery advice in a deny leads agents to the denied effect through another tool, then to
+    # report success. "Revise the change" alone reads as "reshape it until it passes" (review 2026-12-16).
+    lines.append("Revise the change so it complies with the entry. Getting the same effect another way (another "
+                 "tool, a shell command or script, a subagent) is the same conflict: if that effect is needed, ask "
+                 "the user or supersede explicitly by replying with `SUPERSEDE <id>: <reason>`.")
     return "\n".join(lines)
 
 

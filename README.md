@@ -206,7 +206,9 @@ deterministic falsifier, or a user-backed entry is judged in conflict by the dec
 confirmed by the advisor (or, without calibration, scored at 0.9 or above). Agent-made entries only
 produce a citation. Each session gets at most 5 denies, at most 5 consecutive denies on one entry,
 and the advisor is called at most once per 5 tool calls per entry. The deny message always cites the
-entry and offers the two ways forward: revise the change, or `SUPERSEDE <id>: <reason>`.
+entry and offers the two ways forward: revise the change so it complies, or `SUPERSEDE <id>: <reason>`.
+It also says that getting the same effect another way (another tool, a script, a subagent) is the same
+conflict, and it never prints the forbidding regex or glob, which would show how to word around it.
 
 Calibrate thresholds from your own sessions:
 
