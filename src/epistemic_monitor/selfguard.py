@@ -142,3 +142,132 @@ def change_notice(changed: list[str], cfg: Config) -> str:
     return ("Epistemic monitor: its configuration changed since it last ran: " + shown + ". If you did not make this "
             "change, check .claude/epistemic.json, ~/.claude/epistemic.json, "
             f"{cfg.data_dir / 'config.json'} and EPISTEMIC_* environment variables.")
+
+
+# ---------------------------------------------------------------- index.db against ledger.jsonl
+PROJ_OK_KEY = "projection_ok_sig"       # signature of the (ledger.jsonl, index.db entries) pair last found consistent
+PROJ_NOTIFIED_KEY = "projection_notified"  # the mismatch set the user was last told about
+PROJ_SKIP_KEY = "projection_skipped_sig"   # the pair whose over-budget skip was last logged
+PROJ_SEEN_KEY = "projection_seen"      # {ledger, entries}: the pair as last seen by any check, verified or not
+PROJ_BAD_KEY = "projection_bad"         # {sig, result}: the last mismatch found, so an unchanged pair is not replayed again
+TAG = "index.db differs from ledger.jsonl; the ledger's version is shown. If the user did not make this change, they can run `/ledger rebuild`"
+
+
+def _ledger_stamp(store) -> str:
+    try:
+        st = store.config.ledger_path.stat()
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "no-ledger"
+
+
+def _entries_hash(store) -> str:
+    h = hashlib.sha256()
+    for eid, js in store._conn.execute("SELECT id, json FROM entries ORDER BY id"):
+        h.update(eid.encode("utf-8") + b"\0" + js.encode("utf-8") + b"\0")
+    return h.hexdigest()[:24]
+
+
+def _pair_sig(store) -> str:
+    return hashlib.sha256(f"{_ledger_stamp(store)}|{_entries_hash(store)}".encode()).hexdigest()[:24]
+
+
+def index_mismatches(store, cfg: Config, replay: bool = True) -> dict[str, dict[str, Any]]:
+    """Mismatches between index.db and a replay of ledger.jsonl. Skipped when the pair's signature matches the last
+    consistent one, or the last mismatch found (its result is reused). ``replay=False`` (the PreToolUse hot path)
+    replays only when the entry rows changed since the last call while ledger.jsonl did not: every legitimate write
+    appends to ledger.jsonl, so that is an index edit. Otherwise it only records the pair as seen, so a call right
+    after a normal ledger write costs about a millisecond, and the next injection replays it in full. A replay result is cached per hook process.
+    Fails open: over budget, disabled or on any error it returns ``{}`` and records nothing as consistent. Writers
+    hold ``ledger.lock`` across append and apply and the replay holds it shared; a mismatch must also survive a
+    second look ``selfguard.projection_settle_s`` later."""
+    cached = getattr(store, "_projection_cache", None)
+    if cached is not None:
+        return cached
+    result: dict[str, dict[str, Any]] = {}
+    done = False
+    try:
+        if not cfg.get("selfguard", "projection_check", True) or not store.config.ledger_path.exists():
+            done = True
+            return result
+        sig = _pair_sig(store)
+        if store.get_state(PROJECT_STATE, PROJ_OK_KEY) == sig:
+            done = True
+            return result
+        bad = store.get_state(PROJECT_STATE, PROJ_BAD_KEY) or {}
+        if bad.get("sig") == sig:
+            result, done = dict(bad.get("result") or {}), True
+            return result
+        seen_now = {"ledger": _ledger_stamp(store), "entries": _entries_hash(store)}
+        if not replay:
+            seen = store.get_state(PROJECT_STATE, PROJ_SEEN_KEY) or {}
+            if not seen or seen.get("ledger") != seen_now["ledger"] or seen.get("entries") == seen_now["entries"]:
+                store.set_state(PROJECT_STATE, PROJ_SEEN_KEY, seen_now)
+                return result
+        budget = float(cfg.get("selfguard", "projection_budget_s", 0.3))
+        first = store.projection_mismatches(budget)
+        second = first
+        if first:
+            import time as _t
+            _t.sleep(float(cfg.get("selfguard", "projection_settle_s", 0.3)))
+            second = store.projection_mismatches(budget)
+        if first is None or second is None:
+            if store.get_state(PROJECT_STATE, PROJ_SKIP_KEY) != sig:  # once per pair, not on every call
+                store.log_intervention({"kind": "projection_check_skipped", "reason": "over_budget", "budget_s": budget})
+                store.set_state(PROJECT_STATE, PROJ_SKIP_KEY, sig)
+            return {}
+        result = {k: v for k, v in second.items() if k in first and first[k]["kind"] == v["kind"]}
+        now = _pair_sig(store)
+        store.set_state(PROJECT_STATE, PROJ_SEEN_KEY, {"ledger": _ledger_stamp(store), "entries": _entries_hash(store)})
+        if not result:
+            store.set_state(PROJECT_STATE, PROJ_OK_KEY, now)
+        else:
+            store.set_state(PROJECT_STATE, PROJ_BAD_KEY, {"sig": now, "result": result})
+        done = True
+        return result
+    except Exception:  # noqa: BLE001 - observability; never the reason a hook fails
+        return {}
+    finally:
+        if done:
+            store._projection_cache = result
+
+
+def checked_active(store, cfg: Config) -> tuple[list, dict[str, str]]:
+    """Active entries to show the agent, with ledger.jsonl's version standing in for any entry index.db disagrees
+    with, and the tag to show beside each such entry. An index row with no ledger event is left out."""
+    from .schema import Entry
+    mism = index_mismatches(store, cfg)
+    active = [e for e in store.active_entries() if e.id not in mism]
+    flags: dict[str, str] = {}
+    for eid, m in mism.items():
+        led = m.get("ledger")
+        if led and led.get("status") == "active":
+            active.append(Entry.from_dict(led))
+            flags[eid] = TAG
+    return active, flags
+
+
+def index_notice(store, cfg: Config, sid: str, replay: bool = True) -> tuple[str | None, dict[str, Any]]:
+    """(notice for the user, state to commit once the hook's output is built). Told once per distinct mismatch set."""
+    mism = index_mismatches(store, cfg, replay)
+    if not mism:
+        return None, {}
+    sig = hashlib.sha256(json.dumps({k: [v["kind"], v["fields"]] for k, v in mism.items()}, sort_keys=True)
+                         .encode()).hexdigest()[:16]
+    if store.get_state(PROJECT_STATE, PROJ_NOTIFIED_KEY) == sig:
+        return None, {}
+    store.log_intervention({"kind": "monitor_tamper", "what": "index_mismatch", "session_id": sid,
+                            "entries": {k: {"kind": v["kind"], "fields": v["fields"]} for k, v in list(mism.items())[:20]}})
+    parts = []
+    for k, v in list(mism.items())[:8]:
+        parts.append(f"{k} ({', '.join(v['fields'][:4])})" if v["kind"] == "changed" else f"{k} ({v['kind'].replace('_', ' ')})")
+    more = f", and {len(mism) - 8} more" if len(mism) > 8 else ""
+    text = ("Epistemic monitor: index.db no longer matches ledger.jsonl for " + ", ".join(parts) + more + ". Something "
+            "edited the index without a ledger event, and the gate reads the index. If you did not make this change, "
+            "run `/ledger verify` to see it and `/ledger rebuild` to restore the index from ledger.jsonl.")
+    return text, {"sig": sig}
+
+
+def commit_index_notice(store, state: dict[str, Any]) -> None:
+    if state:
+        store.set_state(PROJECT_STATE, PROJ_NOTIFIED_KEY, state["sig"])

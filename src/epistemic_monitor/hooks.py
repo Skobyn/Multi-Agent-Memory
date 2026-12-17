@@ -330,10 +330,10 @@ def _repinned_ids(cfg: Config) -> set[str]:
 def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = None) -> str:
     """Render the pin block from the live ledger. ``dropped`` is the compaction audit's result; ``None`` means a
     refresh between compactions (a hook or CLI command changed the ledger), which keeps the last audit's marks."""
-    active = store.active_entries()
+    active, flags = selfguard.checked_active(store, cfg)
     marks = dropped if dropped is not None else _repinned_ids(cfg)
     pinned, omitted = render_pinned_ex(active, marks, cfg.get("pinning", "max_entries", 25),
-                                       cfg.get("pinning", "max_chars", 10000))
+                                       cfg.get("pinning", "max_chars", 10000), flags=flags)
     if omitted and dropped is not None:  # only on the compaction path, so CLI edits do not spam the log
         store.log_intervention({"kind": "pin_truncated", "omitted": omitted, "active_entries": len(active)})
     _write_if_changed(cfg.pinned_path, pinned)
@@ -354,14 +354,17 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
     write_status(cfg, _session(payload))
     if source == "compact" and cfg.pinned_path.exists():
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
+    active, flags = selfguard.checked_active(store, cfg)  # the ledger's view: an index emptied by SQL is not "no rules"
     if not active:
         return None
     if cfg.get("drift", "enabled", False):
         from .drift import drift_check
         drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=_session(payload))
-        active = store.active_entries()
+        store._projection_cache = None  # drift may have written ledger events: check the pair again
+        active, flags = selfguard.checked_active(store, cfg)
     orphaned = store.needs_review()
-    text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000))
+    text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000),
+                           flags=flags)
     return hooklib.additional_context("session_start", text)
 
 
@@ -716,8 +719,8 @@ def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, 
 
 # ---------------------------------------------------------------- subagents
 def subagent_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
-    active = store.active_entries()
-    text, omitted = render_pinned_ex(active, None, 15, 3000, title="Project decisions you must honor")
+    active, flags = selfguard.checked_active(store, cfg)
+    text, omitted = render_pinned_ex(active, None, 15, 3000, title="Project decisions you must honor", flags=flags)
     store.log_intervention({"kind": "subagent_start", "session_id": _session(payload), "agent_id": payload.get("agent_id"),
                             "agent_type": payload.get("agent_type"), "active_entries": len(active),
                             "payload_keys": sorted(payload),
@@ -777,10 +780,23 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
     return out
 
 
+def _index_notice(cfg: Config, store: LedgerStore, sid: str, replay: bool = True) -> tuple[str | None, dict[str, Any]]:
+    try:
+        return selfguard.index_notice(store, cfg, sid, replay)
+    except Exception:  # noqa: BLE001 - observability only
+        return None, {}
+
+
+def _join(*notes: str | None) -> str | None:
+    return "\n".join(n for n in notes if n) or None
+
+
 def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     notice, state = _config_notice(cfg, store, _session(payload))
-    out = _with_notes("session_start", _session_start(payload, cfg, store), None, notice)
+    inotice, istate = _index_notice(cfg, store, _session(payload))
+    out = _with_notes("session_start", _session_start(payload, cfg, store), None, _join(notice, inotice))
     selfguard.commit(store, state)
+    selfguard.commit_index_notice(store, istate)
     return out
 
 
@@ -789,6 +805,7 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     config that changed since the last call (checked first, so ``gate.tools = []`` cannot hide its own change)."""
     sid = _session(payload)
     notice, state = _config_notice(cfg, store, sid)
+    inotice, istate = _index_notice(cfg, store, sid, replay=False)  # hot path: replays only on an index-only change
     tool = str(payload.get("tool_name") or "")
     target = None
     try:
@@ -804,8 +821,10 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     user_note = notice
     if target:
         user_note = ((notice + "\n") if notice else "") + f"Epistemic monitor: the agent is writing {target} ({tool})."
-    out = _with_notes("pre_tool_use", output, selfguard.advisory_text(target) if target else notice, user_note)
+    out = _with_notes("pre_tool_use", output, selfguard.advisory_text(target) if target else notice,
+                      _join(user_note, inotice))
     selfguard.commit(store, state)   # only now: a gate that raised or was killed leaves the notice to the next call
+    selfguard.commit_index_notice(store, istate)
     return out
 
 HANDLERS: dict[str, hooklib.Handler] = {
