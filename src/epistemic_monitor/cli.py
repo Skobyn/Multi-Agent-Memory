@@ -107,6 +107,8 @@ def ledger(argv: list[str]) -> int:
     s_sup = sub.add_parser("supersede"); s_sup.add_argument("id"); s_sup.add_argument("--reason", required=True)
     s_sup.add_argument("--by", choices=("user", "agent"), default="agent")
     sub.add_parser("pin")
+    sub.add_parser("verify", help="read-only: entries where index.db differs from a replay of ledger.jsonl")
+    sub.add_parser("rebuild", help="restore index.db's entries from ledger.jsonl (prints what differed first)")
     sub.add_parser("graph", help="dependency and supersession edges, with the entries that need review")
     s_dd = sub.add_parser("dedupe", help="find active entries that say the same thing; --apply keeps the earliest and supersedes the rest")
     s_dd.add_argument("--apply", action="store_true"); s_dd.add_argument("--by", choices=("user", "agent"), default="agent")
@@ -168,6 +170,18 @@ def ledger(argv: list[str]) -> int:
                   f"refused: {args.id.upper()} is a user decision; only the user may supersede it (use --by user if the user asked)")
         elif args.cmd == "pin":
             print(write_pinned(cfg, store))
+        elif args.cmd in ("verify", "rebuild"):
+            mism = store.projection_mismatches()
+            for eid, m in (mism or {}).items():
+                print(f"{eid}: {m['kind'].replace('_', ' ')}" + (f" ({', '.join(m['fields'])})" if m["fields"] else ""))
+            if args.cmd == "verify":
+                print("index.db matches ledger.jsonl" if not mism else
+                      f"{len(mism)} entr{'y' if len(mism) == 1 else 'ies'} differ; `ledger rebuild` restores them from ledger.jsonl")
+            else:
+                n = store.rebuild_from_events()
+                store.log_intervention({"kind": "index_rebuilt", "events": n, "differed": sorted(mism or {})})
+                write_pinned(cfg, store)
+                print(f"rebuilt index.db from {n} ledger events")
         elif args.cmd == "graph":
             g = store.graph()
             by_id = {n["id"]: n for n in g["nodes"]}

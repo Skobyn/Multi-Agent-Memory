@@ -31,13 +31,14 @@ def rank_entries(entries: list[Entry], dropped: set[str] | None = None) -> list[
 
 
 def render_pinned(entries: list[Entry], dropped: set[str] | None = None, max_entries: int = 25,
-                  max_chars: int = 10000, title: str = "Active decisions (epistemic monitor)") -> str:
-    return render_pinned_ex(entries, dropped, max_entries, max_chars, title)[0]
+                  max_chars: int = 10000, title: str = "Active decisions (epistemic monitor)",
+                  flags: dict[str, str] | None = None) -> str:
+    return render_pinned_ex(entries, dropped, max_entries, max_chars, title, flags)[0]
 
 
 def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_entries: int = 25,
-                     max_chars: int = 10000, title: str = "Active decisions (epistemic monitor)"
-                     ) -> tuple[str, list[str]]:
+                     max_chars: int = 10000, title: str = "Active decisions (epistemic monitor)",
+                     flags: dict[str, str] | None = None) -> tuple[str, list[str]]:
     """Like render_pinned, also returning the ids truncated out of the block (for auditing).
     Verbatim statements, hard tier first, dropped-by-compaction first, bounded by entries and
     characters. The hard tier (user-sourced constraints and process steps) is exempt from both
@@ -57,6 +58,8 @@ def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_
         mark = " [re-pinned: dropped by compaction]" if dropped and e.id in dropped else ""
         if e.evidence_unverified:
             mark += " [unverified: cited user quote not found in user turns; confirm or supersede]"
+        if flags and e.id in flags:
+            mark += f" [{flags[e.id]}]"
         line = f"- **{e.id}** [{e.type}, {prov}]{mark}: {e.statement}"
         if e.rationale:
             line += f" — {e.rationale}"
@@ -77,8 +80,10 @@ def render_pinned_ex(entries: list[Entry], dropped: set[str] | None = None, max_
     return "\n".join(head + body + tail).strip() + "\n", omitted
 
 
-def render_briefing(entries: list[Entry], orphaned: list[Entry], max_entries: int, max_chars: int) -> str:
-    text = render_pinned(entries, None, max_entries, max_chars - 600, title="Session briefing: active decisions")
+def render_briefing(entries: list[Entry], orphaned: list[Entry], max_entries: int, max_chars: int,
+                    flags: dict[str, str] | None = None) -> str:
+    text = render_pinned(entries, None, max_entries, max_chars - 600, title="Session briefing: active decisions",
+                         flags=flags)
     if orphaned:
         lines = ["", "### Needs review: decisions whose premise was superseded",
                  "Confirm each with `/ledger resolve <id> --keep` or retire it with `/ledger resolve <id> --retire` (a user entry also needs `--by user`, only at the user's request)."]

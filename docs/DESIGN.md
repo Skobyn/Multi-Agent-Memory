@@ -876,3 +876,17 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-17): index.db is checked against ledger.jsonl
+
+From `docs/RESEARCH-2026-12-17.md` (2612.11030). Before the pin block, the SessionStart briefing or the subagent
+block is rendered, and before every gated call, `selfguard.index_mismatches` compares index.db's entry rows with a
+replay of ledger.jsonl through `_apply_event` into an in-memory index (`LedgerStore.projection_mismatches`). The
+replay is skipped when the pair's signature matches the last consistent or last mismatched one. On PreToolUse it
+runs only when the entry rows changed while ledger.jsonl did not. Writers hold `ledger.lock` across append and
+apply (the replay holds it shared), and an event is applied as stamped. `entry_add` fills missing timestamps from
+the event's `ts`. A mismatch must still be there after `selfguard.projection_settle_s`, and the replay has
+`projection_budget_s` (it fails open and logs `projection_check_skipped` once per pair). Injection shows ledger.jsonl's version of a mismatched entry, tagged, restores a
+deleted one and leaves out a row with no event. The user gets one `systemMessage` per distinct mismatch set, logged
+as `monitor_tamper` / `index_mismatch`. `ledger verify` lists the differences and `ledger rebuild` restores the
+index from ledger.jsonl. It never denies, and the gate keeps reading index.db until the user rebuilds.

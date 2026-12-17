@@ -7,10 +7,13 @@ or audit decision goes to ``interventions.jsonl``.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import sqlite3
 import struct
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -75,10 +78,30 @@ class LedgerStore:
         self._conn.close()
 
     # ------------------------------------------------------------------ events
-    def _append_event(self, event: dict[str, Any]) -> None:
+    def _append_event(self, event: dict[str, Any]) -> dict[str, Any]:
         event = {"ts": now_iso(), **event}
         with open(self.config.ledger_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        return event  # applied as stamped, so the index and a replay read the same ``ts``
+
+    @contextlib.contextmanager
+    def _ledger_lock(self, shared: bool = False):
+        """Hold ``ledger.lock`` across appending an event and applying it to the index (exclusive), or across reading
+        both for the projection check (shared), so a check never sees the two halves of another process's write and
+        two writers cannot apply their events in a different order from the file. Fails open."""
+        fh = None
+        try:
+            fh = open(self.config.data_dir / "ledger.lock", "a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        except OSError:
+            pass
+        try:
+            yield
+        finally:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fh.close()
 
     def iter_events(self) -> Iterable[dict[str, Any]]:
         if not self.config.ledger_path.exists():
@@ -107,13 +130,76 @@ class LedgerStore:
             n += 1
         return n
 
+    # ------------------------------------------------------------------ projection check
+    def entry_rows(self) -> dict[str, dict[str, Any]]:
+        """Every entry row in this index, normalised through ``Entry`` so both sides of a comparison match."""
+        return {r[0]: Entry.from_dict(json.loads(r[1])).to_dict()
+                for r in self._conn.execute("SELECT id, json FROM entries")}
+
+    def replay_rows(self, budget_s: float | None = None) -> dict[str, dict[str, Any]] | None:
+        """What index.db should hold: ledger.jsonl replayed through ``_apply_event`` (the same code path as
+        ``rebuild_from_events``, so the two cannot drift) into an in-memory index. None when the replay ran over
+        ``budget_s``. Reads only; nothing is logged or written."""
+        shadow = LedgerStore.__new__(LedgerStore)
+        shadow.config, shadow.dirty = self.config, False
+        shadow._conn = sqlite3.connect(":memory:")
+        try:
+            shadow._create_tables()
+            t0 = time.monotonic()
+            for ev in self.iter_events():
+                shadow._apply_event(ev, record=False)
+                if budget_s is not None and time.monotonic() - t0 > budget_s:
+                    return None
+            return shadow.entry_rows()
+        finally:
+            shadow._conn.close()
+
+    def projection_mismatches(self, budget_s: float | None = None) -> dict[str, dict[str, Any]] | None:
+        """Entries where index.db differs from a replay of ledger.jsonl (``Remembering Is Not Being Right``, arXiv
+        2612.11030: an agent follows its own record even after the record is silently edited). Every hook reads
+        index.db, so a direct SQL edit that rewrites a user rule, empties its falsifiers, flips its provenance or
+        status, or deletes the row takes effect with no ledger event. Returns ``{id: {"kind", "fields", "ledger"}}``
+        where kind is ``changed``, ``missing_from_index`` or ``not_in_ledger`` and ``ledger`` is the replayed entry
+        (None for ``not_in_ledger``); None when the replay was over budget."""
+        with self._ledger_lock(shared=True):
+            want = self.replay_rows(budget_s)
+            if want is None:
+                return None
+            have = self.entry_rows()
+        out: dict[str, dict[str, Any]] = {}
+        for eid in sorted(set(want) | set(have)):
+            w, h = want.get(eid), have.get(eid)
+            if w == h:
+                continue
+            if h is None:
+                out[eid] = {"kind": "missing_from_index", "fields": [], "ledger": w}
+            elif w is None:
+                out[eid] = {"kind": "not_in_ledger", "fields": [], "ledger": None}
+            else:
+                out[eid] = {"kind": "changed", "fields": sorted(k for k in set(w) | set(h) if w.get(k) != h.get(k)),
+                            "ledger": w}
+        return out
+
     def _apply_event(self, ev: dict[str, Any], record: bool = True) -> None:
-        kind = ev.get("event")
-        if record:
-            self._append_event(ev)
+        if not record:
+            self._apply(ev)
+            return
+        with self._ledger_lock():
+            ev = self._append_event(ev)
             self.dirty = True  # ledger changed in this process: pinned.md and the MEMORY.md mirror are stale
+            self._apply(ev, record=True)
+
+    def _apply(self, ev: dict[str, Any], record: bool = False) -> None:
+        """Apply one event to the index. ``record``: a live event (log side effects such as ``cascade_skipped``)."""
+        kind = ev.get("event")
         if kind == "entry_add":
-            self._upsert(Entry.from_dict(ev["entry"]))
+            d = dict(ev["entry"])
+            ts = ev.get("ts")
+            if ts:  # an older or hand-written event without these would get a fresh now_iso() on every replay
+                d.setdefault("valid_from", ts)
+                d.setdefault("last_verified", ts)
+                d["provenance"] = {"timestamp": ts, **(d.get("provenance") or {})}
+            self._upsert(Entry.from_dict(d))
         elif kind == "entry_update":
             e = self.get_entry(ev["id"])
             if e is None:

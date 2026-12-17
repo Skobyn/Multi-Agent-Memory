@@ -73,6 +73,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     # Premise drift (MemTrace-style validity check): off by default; agent/summary premises only.
     "drift": {"enabled": False, "time_budget_s": 0.2, "max_paths": 10},
     "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": True},
+    # index.db checked against a replay of ledger.jsonl before ledger content is injected or a call is gated
+    "selfguard": {"projection_check": True, "projection_budget_s": 0.3, "projection_settle_s": 0.3},
     "audit": {
         "entailment_check": True, "entailment_threshold": 0.5, "entailment_time_budget_s": 10,
         "behavior_watch": True, "behavior_watch_batches": 3, "behavior_watch_threshold": 0.6,
