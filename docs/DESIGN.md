@@ -876,3 +876,17 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-18): detours and deletions
+
+From `docs/RESEARCH-2026-12-18.md` (2611.37500, 2612.09551). The Bash classifier now reads the file operands of
+`sed -i`, `perl -i`, formatters in write mode, `git checkout -- …`, `git restore` (not `--staged` alone) and
+`patch FILE`, as well as the path in `open('p','w')` and `writeFileSync('p')`. These operands are read only for a
+command in command position, and with bounded work. `Change.targets` holds them relative to cwd without a leading
+`./`, and `path_glob_forbidden` and path scopes use them. A directory operand is never a Tier-0 trip, but it does
+bring scoped entries to the model. Inside the advisor cooldown, another tool reaching a file the entry was just denied
+on is advised again, once per deny. Nothing is denied from memory alone. The advisor's `next_step` may not suggest
+another route, and the citation states that the same effect by another tool is the same conflict. Edit and MultiEdit
+carry `old_string` as `Change.removed`, which is part of the fingerprint. The advisor sees it as
+`planned_change.deleted_text`; the decision model sees it only for a pure deletion. Retrieval and
+`diff_regex_forbidden` stay on the added text.
