@@ -75,7 +75,7 @@ def test_authorization_shaped_goes_to_advisor_regardless_of_score(cfg, store):
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.2), llm=llm)
     res = pipe.evaluate("Bash", {"command": "git commit -am 'wip'"}, "s1")
     assert res.flagged == [] and res.tier_reached == 3
-    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" in res.reason
+    assert res.conflicts == ["R-0001"] and res.decision == "deny" and "run pytest first" not in res.reason
 
 
 def test_command_requires_prior_falsifier(cfg, store):
@@ -134,8 +134,10 @@ def test_first_write_advisor_reviews_pinned_ledger(cfg, store):
 
 
 def test_advisor_cooldown(cfg, store):
+    """A consistent verdict puts the entry on cooldown; a conflict verdict does not (the calls right after a deny are
+    where a detour comes, review 2026-12-19)."""
     e = _pg(store)
-    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "n", "reason": "r"}])
     pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
     assert len(llm.calls) == 1
@@ -143,6 +145,16 @@ def test_advisor_cooldown(cfg, store):
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior])  # 1 step later: on cooldown
     assert len(llm.calls) == 1
     pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior] * 6)
+    assert len(llm.calls) == 2
+
+
+def test_conflict_verdict_sets_no_cooldown(cfg, store):
+    e = _pg(store)
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [e.id], "next_step": "n", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.95), llm=llm)
+    pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[])
+    prior = {"tool": "Edit", "path": "src/db/client.py", "mutating": True}
+    pipe.evaluate("Edit", _edit("import pymongo"), "s1", history=[prior])
     assert len(llm.calls) == 2
 
 

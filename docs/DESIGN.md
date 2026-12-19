@@ -876,3 +876,16 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-19): detours after a deny
+
+From `docs/RESEARCH-2026-12-19.md` (2611.37500). The Bash classifier now returns target paths for in-place
+`sed`/`perl`, `git checkout ... -- <paths>`, `git restore`, and `open(p, 'w'|'a')` / `writeFileSync(p, ...)`. Before
+this, those calls classified as `writes_source` with no paths, so a `path_glob_forbidden` falsifier or a path-scoped
+entry denied an Edit and then let `sed -i` on the same file through. A deny carries no advisor `next_step`. It ends
+with a fixed line saying that the same result through another tool does not resolve the conflict, then the
+revise-or-supersede line. Its model trips carry a fixed detail instead of the advisor's free-text reason. An
+advisory keeps `next_step`. A deny lifts the advisor cooldown on the denied entries, and nothing else does. After a
+deny, `last_advice` holds a one-line note of the deny, for five calls, instead of the advisor's hint. Heredoc bodies,
+read-mode `open`, `git restore --staged` and redirect targets are not write targets. A directory target covers the
+globs under it, except `.`. `classify` is cached.
