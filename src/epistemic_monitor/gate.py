@@ -56,7 +56,9 @@ Use "supersede_proposed" when the change is a deliberate, reasonable replacement
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short.
+On a conflict, "next_step" is how to comply or to ask the user; never another tool, command or path that would reach
+the same result, which is the same conflict."""
 
 
 # ---------------------------------------------------------------- data
@@ -156,7 +158,17 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
 
 
 def _match_glob(path: str, glob: str) -> bool:
-    return fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob)
+    if fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob):
+        return True
+    # a directory target (`git checkout -- src/legacy`, `rm -r src/legacy`) covers every file under it. Not `.`:
+    # a whole-tree command is too broad to cite one rule against (review 2026-12-19)
+    d = path.strip().rstrip("/")
+    while d.startswith("./"):
+        d = d[2:]
+    if not d or d == "." or any(c in d for c in "*?["):
+        return False
+    literal = re.split(r"[*?\[]", glob.lstrip("./") if glob.startswith("./") else glob, maxsplit=1)[0]
+    return literal.startswith(d + "/")
 
 
 def entry_in_scope(entry: Entry, change: Change) -> bool:
@@ -274,7 +286,14 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     return result
 
 
-def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "") -> str:
+DETOUR_LINE = "Getting the same result through another tool or command does not resolve this conflict."
+
+
+def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "", deny: bool = False) -> str:
+    """The deny text carries no recovery hint: one sentence of advice in a denial raised prohibited-effect detours
+    through another tool from 3-30% to 46-100% (arXiv 2611.37500), and the advisor's free-text next_step can name
+    exactly such a route ("use sed via Bash instead"). Revise-or-supersede stays; next_step is kept only on an
+    advisory, where the call goes through anyway."""
     lines = ["Epistemic monitor: this change conflicts with recorded decisions."]
     for t in trips:
         e = entries_by_id.get(t.entry_id)
@@ -287,8 +306,10 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         if e.provenance.source == "user" and e.evidence:
             said = ("(unverified: not found in user turns) quoted as user" if e.evidence_unverified else "user said")
             lines.append(f"  {said}: \"{' '.join(e.evidence[:200].split())}\"")
-    if next_step:
+    if next_step and not deny:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
+    if deny:
+        lines.append(DETOUR_LINE)
     lines.append("Either revise the change, or supersede explicitly by replying with "
                  "`SUPERSEDE <id>: <reason>`.")
     return "\n".join(lines)
@@ -601,8 +622,7 @@ class GatePipeline:
         trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
             Trip(eid, "model", (res.advisor or {}).get("reason") or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}")
             for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
-        citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
-        res.reason = citation
+        next_step = (res.advisor or {}).get("next_step", "")
         enforce = bool(self.g.get("enforce", True))
         user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
@@ -614,12 +634,23 @@ class GatePipeline:
         capped = [e for e in conflicts if int(per_entry.get(e, 0)) >= cap]
         if enforce and hard and denies < budget and not capped:
             res.decision = "deny"
+            # the advisor's free-text reason can carry the same detour hint as next_step ("... running sed -i via
+            # Bash would apply the same patch"); a deny cites the entry and a fixed detail (review 2026-12-19)
+            res.reason = format_citation(by_id, [t if t.kind != "model" else Trip(t.entry_id, "model", "found in conflict "
+                                                 "by the monitor's review") for t in trips_for_citation], deny=True)
+            # no advisor cooldown on a denied entry: the calls right after a deny are the detour window, and the
+            # cooldown let them through on an uncalibrated score. Only a deny lifts it, so advisory loops (agent
+            # entries, budget spent) stay rate-limited (review 2026-12-19)
+            last_calls = dict(self.store.get_state(session_id, "advisor_last_call", {}) or {})
+            if any(last_calls.pop(e, None) is not None for e in list(conflicts)):
+                self.store.set_state(session_id, "advisor_last_call", last_calls)
             self.store.set_state(session_id, "denies", denies + 1)
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
         else:
             res.decision = "advisory"
+            res.reason = format_citation(by_id, trips_for_citation, next_step)
             if capped:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:

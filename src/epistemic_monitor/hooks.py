@@ -521,6 +521,9 @@ def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore)
     return None
 
 
+DENY_NOTE_STEPS = 5   # calls after a deny that the advisor is told about it
+
+
 def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     tool = str(payload.get("tool_name") or "")
@@ -563,6 +566,15 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     embedder = _embedder_for(cfg) if entries else None
     pipeline = GatePipeline(store, cfg, dm=dm, llm=llm, embedder=embedder, calibration=load_calibration(cfg))
     last_advice = str(store.get_state(sid, "last_advice", "") or "")
+    note_left = store.get_state(sid, "deny_note_left", None)
+    if note_left is not None:
+        # a deny note covers the detour window only, not every later change
+        if int(note_left) <= 0:
+            last_advice = ""
+            store.set_state(sid, "last_advice", "")
+            store.set_state(sid, "deny_note_left", None)
+        else:
+            store.set_state(sid, "deny_note_left", int(note_left) - 1)
     slice_text = _trajectory_slice(payload.get("transcript_path"), int(cfg.get("gate", "advisor_slice_turns", 12))) if entries else ""
     result = pipeline.evaluate(tool, payload.get("tool_input") or {}, sid, history, slice_text, last_advice)
     # record this call in the session's tool history (for structural signals and process-order falsifiers)
@@ -570,8 +582,20 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
     store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
-    if result.advisor and result.advisor.get("next_step"):
+    if result.decision == "deny":
+        # the next advisor call sees that this target was just denied, not the advisor's own recovery hint, which
+        # would be in front of it when it judges the detour (2611.37500). Command text is flattened onto one line.
+        what = " ".join(f"{tool} {ch.path or ch.command}".split())[:160]
+        store.set_state(sid, "last_advice", f"The previous call ({what}) was denied for {', '.join(result.conflicts)}; "
+                                            "a later call with the same effect is the same conflict.")
+        store.set_state(sid, "deny_note_left", DENY_NOTE_STEPS)
+    elif result.advisor and result.advisor.get("verdict") == "consistent" and not result.advisor.get("unparsed") \
+            and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
+        store.set_state(sid, "deny_note_left", None)
+    elif result.decision != "allow" or result.advisor:
+        store.set_state(sid, "last_advice", "")   # a deny note must not go stale onto unrelated changes
+        store.set_state(sid, "deny_note_left", None)
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
