@@ -876,3 +876,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-20): denials without hints, verdicts scoped to what they reviewed
+
+From `docs/RESEARCH-2026-12-20.md` (2611.37500, 2612.00080). A deny never quotes the advisor's `next_step`. It ends
+with `DENY_EFFECT_NOTE` (the entry rules out the effect, not the command), and for a tripped `command_requires_prior`
+it names the required prior step from the falsifier. An advisory keeps `next_step` only from a flagged review, never
+from the first-write briefing. A conflict verdict does not start advisor cooldown. A consistent verdict clears only
+the entries it reviewed, and a flagged entry skipped for cooldown keeps the no-advisor rule. The advisor's recent
+calls carry their gate outcome. `classify` names the targets of `sed -i`, `perl -pi` and Python `open(..., 'w')`.
+`_DESTRUCTIVE` covers `git checkout -- `, `git restore`, `git stash drop|clear` and `git clean -f`. The advisor's
+`quote` and `quote_supported` are logged as a shadow record and decide nothing.
