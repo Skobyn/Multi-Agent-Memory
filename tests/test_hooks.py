@@ -247,7 +247,7 @@ def test_gate_model_path_through_hook(cfg, store, monkeypatch):
                                 "tool_input": {"file_path": "src/db/client.py", "old_string": "a",
                                                "new_string": "from pymongo import MongoClient  # replace the database client"}}, cfg)
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "keep the Postgres engine" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "keep the Postgres engine" not in out["hookSpecificOutput"]["permissionDecisionReason"]   # no hint (2611.37500)
     rec = _logged(cfg, "gate")[-1]
     assert rec["tier_reached"] == 3 and rec["conflicts"] == ["D-0001"] and rec["advisor"]["verdict"] == "conflict"
 

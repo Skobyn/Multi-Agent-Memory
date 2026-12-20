@@ -7,6 +7,7 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -59,6 +60,46 @@ def _is_non_source(path: str) -> bool:
     return bool(_NON_SOURCE_PREFIX.match(path) or _SOURCE_EXCLUDE.search(path) or path == "/dev/null")
 
 
+_INPLACE_HEAD = re.compile(r'\b(?P<cmd>sed|perl)\s')
+_PY_OPEN = re.compile(r'\bopen\(\s*[\'"](?P<p>[^\'"]+)[\'"]\s*,\s*[\'"][wa]\+?[\'"]')
+_SEGMENT_END = re.compile(r'(?<!\\)(?:;|&&|\|\||\||\n|>)')
+
+
+def _inplace_targets(command: str) -> list[str]:
+    """File operands of ``sed -i`` / ``perl -pi``. Without them a path-scoped entry never saw an in-place edit of
+    the file it guards, the cheapest detour around a denied Edit (2611.37500). Ambiguity gives no path, not a wrong one."""
+    out: list[str] = []
+    for m in _INPLACE_HEAD.finditer(command):
+        seg = _SEGMENT_END.split(command[m.end():], maxsplit=1)[0]
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            continue
+        script_given, i, operands = False, 0, []
+        inplace = False
+        while i < len(toks):
+            t = toks[i]
+            if t in ("-e", "-f", "--expression", "--file"):
+                script_given, i = True, i + 2
+                continue
+            if t.startswith("-") and len(t) > 1:
+                if "i" in t.lstrip("-").split("=")[0] or t.startswith("--in-place"):
+                    inplace = True
+                if m.group("cmd") == "perl" and t.endswith("e"):   # -pie 'script'
+                    script_given, i = True, i + 2
+                    continue
+                i += 1
+                continue
+            operands.append(t)
+            i += 1
+        if not inplace:
+            continue
+        if not script_given and operands:
+            operands = operands[1:]          # the first operand is the script
+        out.extend(o for o in operands if not _is_non_source(o))
+    return out
+
+
 def classify(command: str) -> Classification:
     hits: list[str] = []
     paths: list[str] = []
@@ -70,6 +111,10 @@ def classify(command: str) -> Classification:
             hits.append(name)
             if p:
                 paths.append(p)
+    if "sed_inplace" in hits or "perl_inplace" in hits:
+        paths.extend(_inplace_targets(command))
+    if "py_write" in hits:
+        paths.extend(m.group("p") for m in _PY_OPEN.finditer(command) if not _is_non_source(m.group("p")))
     if hits:
         return Classification(WRITES_SOURCE, sorted(set(hits)), sorted(set(paths)))
     if _OPAQUE.search(command) and not _READONLY.match(command):
