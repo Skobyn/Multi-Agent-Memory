@@ -61,3 +61,20 @@ def test_inplace_and_python_writes_name_their_files():
     assert classify("python3 -c \"open('auth.py','w').write('x')\"").paths == ["auth.py"]
     assert classify("sed -i s/a/b/ /tmp/x").paths == []
     assert classify("sed -n 1,5p auth.py").verdict == NO_SOURCE_WRITE
+
+
+def test_inplace_parser_review_2026_12_20():
+    assert classify("sed -i '' 's/a/b/' src/x.py").paths == ["src/x.py"]           # macOS empty suffix
+    for c in ("sed -i 's/a|b/c/' src/x.py", "sed -i 's/a;b/c/' src/x.py",          # quoted separators
+              "sed -e 's/a/b/' -i src/x.py", "sed --in-place 's/a/b/' src/x.py",
+              "perl -pie 's/a/b/' src/x.py", "perl -0777 -pi -e 's/a/b/' src/x.py"):
+        assert "src/x.py" in classify(c).paths, c
+    assert classify("perl -Mstrict -e 1 x.pl").verdict == NO_SOURCE_WRITE
+
+
+def test_inplace_parser_is_bounded():
+    import time
+    t = time.monotonic()
+    for c in ("sed -i x " * 1000, "sed -i 's/a/b/' src/x.py && echo \"" + "use sed to fix " * 1500 + "\""):
+        classify(c)
+    assert time.monotonic() - t < 1.0

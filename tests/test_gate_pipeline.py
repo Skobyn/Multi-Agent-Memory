@@ -295,3 +295,31 @@ def test_detour_commands_are_destructive():
         assert _DESTRUCTIVE.search(c), c
     for c in ("git checkout main", "git stash list", "git clean -n"):
         assert not _DESTRUCTIVE.search(c), c
+
+
+def test_destructive_review_2026_12_20():
+    from epistemic_monitor.gate import _DESTRUCTIVE
+    for c in ("git restore --staged src/a.py", "git clean -fdn", "git clean -n -f", "git clean --dry-run -f"):
+        assert not _DESTRUCTIVE.search(c), c
+    assert _DESTRUCTIVE.search("git restore --staged --worktree src/a.py")
+
+
+def test_entry_kept_on_cooldown_is_not_cited_with_consistent_reason(cfg, store):
+    e = make_entry(store, statement="Never discard uncommitted work.")
+    make_entry(store, statement="Keep commit messages in the imperative mood.")
+    llm = FakeLLM([{"verdict": "consistent", "entry_ids": [], "next_step": "",
+                    "reason": "Listing is read-only; to discard, use git stash drop instead."}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.97), llm=llm)
+    store.set_state("s1", "advisor_last_call", {e.id: 0})
+    res = pipe.evaluate("Bash", {"command": "git stash list"}, "s1", history=[{"tool": "Bash", "command": "ls"}])
+    assert res.decision == "deny" and "git stash drop" not in res.reason and "not reviewed by the advisor" in res.reason
+
+
+def test_conflict_verdict_on_other_entry_keeps_entry_on_cooldown(cfg, store):
+    e = make_entry(store, statement="Never discard uncommitted work.")
+    f = make_entry(store, source="agent", confirmed=False, statement="Keep commit messages in the imperative mood.")
+    llm = FakeLLM([{"verdict": "conflict", "entry_ids": [f.id], "next_step": "", "reason": "r"}])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(default=0.97), llm=llm)
+    store.set_state("s1", "advisor_last_call", {e.id: 0})
+    res = pipe.evaluate("Bash", {"command": "git stash list"}, "s1", history=[{"tool": "Bash", "command": "ls"}])
+    assert set(res.conflicts) == {e.id, f.id} and res.decision == "deny"
