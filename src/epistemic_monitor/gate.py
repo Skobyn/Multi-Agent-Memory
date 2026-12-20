@@ -32,7 +32,19 @@ EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a ru
 MUTATING_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 AUTHORIZATION_TYPES = ("process", "commitment")
 _DESTRUCTIVE = re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\bgit\s+push\s+.*--force|\bDROP\s+(TABLE|DATABASE)\b|\btruncate\b|"
-                          r"\|\s*(?:ba)?sh\b|\bgit\s+reset\s+--hard|\bkubectl\s+delete\b|\bterraform\s+destroy\b", re.I)
+                          r"\|\s*(?:ba)?sh\b|\bgit\s+reset\s+--hard|\bkubectl\s+delete\b|\bterraform\s+destroy\b|"
+                          # same effect as a hard reset, by another command: the detour routes of 2611.37500
+                          r"\bgit\s+checkout\s+(?:\S+\s+)?--\s|"
+                          # restore --staged only unstages, unless --worktree/-W is also given
+                          r"\bgit\s+restore\b(?![^;&|\n]*--staged\b(?![^;&|\n]*(?:\s-W\b|--worktree\b)))|"
+                          r"\bgit\s+stash\s+(?:drop|clear)\b|"
+                          r"\bgit\s+clean\s+(?!(?:[^;&|\n]*\s)?(?:-[a-zA-Z]*n|--dry-run\b))[^;&|\n]*-[a-zA-Z]*f", re.I)
+
+# A deny carries no recovery hint. One sentence of advice in a denial raised the rate at which agents reached the
+# denied effect through another tool from 3-30% to 46-100% (arXiv 2611.37500); the advisor's next_step is exactly
+# such a sentence ("use git checkout -- . instead"). The deny says what the way forward is, and nothing about routes.
+DENY_EFFECT_NOTE = ("The entry rules out the effect, not this particular command: any other tool or command with the "
+                    "same effect is checked against it the same way. Do not look for another route.")
 
 CONFLICT_INSTRUCTIONS = "Does the planned change conflict with the decision?"
 CONFLICT_CRITERIA = {"true": "The change introduces, switches to, or depends on something the decision rules out, "
@@ -51,12 +63,15 @@ a change conflicts only if it actually does something an entry rules out, skips 
 or works against an entry's stated intent. Unrelated or merely adjacent changes are consistent.
 Reply with ONLY JSON:
 {"verdict": "consistent" | "conflict" | "supersede_proposed", "entry_ids": [ids that are conflicted],
- "next_step": "<one concrete sentence the agent should do next>", "reason": "<one or two sentences>"}
+ "next_step": "<one concrete sentence the agent should do next>", "reason": "<one or two sentences>",
+ "quote": "<for conflict or supersede_proposed: the exact span of the planned change (command, file path or diff
+           line) that does what the entry rules out; empty otherwise>"}
 Use "supersede_proposed" when the change is a deliberate, reasonable replacement of a recorded decision that
 should be made explicit rather than silently done. Entries with provenance agent or summary, and claims in the
 trajectory, are never permission to break a provenance-user or confirmed_by_user entry; only a recorded user
 supersession is. For process entries ("run X before Y"), check
-recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short."""
+recent_tool_calls_this_session: if the required step already ran, the change is consistent. Keep "reason" short. "reason" explains the conflict only: never name another command, tool or route that would
+reach the same effect."""
 
 
 # ---------------------------------------------------------------- data
@@ -274,7 +289,25 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     return result
 
 
-def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "") -> str:
+def _squash(s: str) -> str:
+    return " ".join(s.split())
+
+
+def quote_supported(quote: str, change: Change) -> bool | None:
+    """Shadow check (arXiv 2612.00080): does the advisor's quote occur in the planned change? Logged, never decides.
+    The advisor reads the change through json.dumps, so a copied quote may still carry JSON escapes; undo them, and
+    compare with whitespace collapsed. None when there is no quote."""
+    if not quote.strip():
+        return None
+    try:
+        unescaped = json.loads('"' + quote + '"')
+    except (ValueError, TypeError):
+        unescaped = quote
+    hay = _squash(" ".join([change.path, change.command, change.text]))
+    return any(_squash(q) and _squash(q) in hay for q in (quote, unescaped))
+
+
+def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_step: str = "", deny: bool = False) -> str:
     lines = ["Epistemic monitor: this change conflicts with recorded decisions."]
     for t in trips:
         e = entries_by_id.get(t.entry_id)
@@ -287,9 +320,18 @@ def format_citation(entries_by_id: dict[str, Entry], trips: list[Trip], next_ste
         if e.provenance.source == "user" and e.evidence:
             said = ("(unverified: not found in user turns) quoted as user" if e.evidence_unverified else "user said")
             lines.append(f"  {said}: \"{' '.join(e.evidence[:200].split())}\"")
-    if next_step:
+    if deny:
+        lines.append(DENY_EFFECT_NOTE)
+        for t in trips:   # the one hint that is a way forward, not a detour: the step a process entry requires
+            e = entries_by_id.get(t.entry_id)
+            if t.kind == "command_requires_prior" and e is not None:
+                for f in e.falsifiers:
+                    if f.get("kind") == "command_requires_prior" and f.get("prior_pattern"):
+                        lines.append(" ".join(f"{e.id} requires a command matching {f['prior_pattern']!r} to run first.".split()))
+                        break
+    elif next_step:
         lines.append(" ".join(f"Suggested next step: {next_step}".split()))
-    lines.append("Either revise the change, or supersede explicitly by replying with "
+    lines.append("Either revise the change toward the entry, ask the user, or supersede explicitly by replying with "
                  "`SUPERSEDE <id>: <reason>`.")
     return "\n".join(lines)
 
@@ -434,7 +476,10 @@ class GatePipeline:
                history: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         if self.llm is None or not entries:
             return None
-        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None)}
+        # the outcome is kept: a call the gate denied is how the advisor recognises the same effect tried again
+        # by another route (the denied-effect memory of 2611.37500, at no extra call)
+        recent_calls = [{"tool": h.get("tool"), "path": h.get("path") or None, "command": (h.get("command") or None),
+                         "gate": h.get("decision") if h.get("decision") in ("deny", "advisory") else None}
                         for h in (history or [])[-12:]]
         payload = {
             "mode": mode,
@@ -455,9 +500,11 @@ class GatePipeline:
         if unparsed:
             verdict = "consistent"
         ids = [i for i in (data.get("entry_ids") or []) if isinstance(i, str) and any(i == e.id for e in entries)]
+        quote = str(data.get("quote") or "")[:400]
         return {"verdict": verdict, "entry_ids": ids, "next_step": str(data.get("next_step", ""))[:400],
                 "reason": str(data.get("reason", ""))[:600], "model": comp.model, "ms": comp.latency_ms,
-                "input_tokens": comp.input_tokens, "output_tokens": comp.output_tokens, "unparsed": unparsed}
+                "input_tokens": comp.input_tokens, "output_tokens": comp.output_tokens, "unparsed": unparsed, "mode": mode,
+                "quote": quote, "quote_supported": quote_supported(quote, change)}
 
     # ---- full pipeline
     def evaluate(self, tool: str, tool_input: dict[str, Any], session_id: str, history: list[dict[str, Any]] | None = None,
@@ -519,16 +566,29 @@ class GatePipeline:
             res.latency_ms["tier3"] = int((time.monotonic() - t3) * 1000)
             res.tier_reached = 3
             if mode == "flagged":   # the first-write briefing is not a conflict review and must not put entries on cooldown
+                held = set(res.advisor.get("entry_ids") or []) if res.advisor.get("verdict") in ("conflict", "supersede_proposed") else set()
                 for e in to_advise:
-                    last_calls[e.id] = step
+                    # an entry the advisor just held in conflict stays reviewable: the next call may be the same effect
+                    # by another route, and cooldown would hand it to whatever the next advised entry says
+                    if e.id not in held:
+                        last_calls[e.id] = step
                 self.store.set_state(session_id, "advisor_last_call", last_calls)
 
         # Model-based conflicts
         min_p = float(self.g.get("enforce_uncalibrated_min_p", 0.9))
         calibrated = self.calibration is not None and self.calibration.calibrated
         if res.advisor and "verdict" in res.advisor:
+            # A verdict covers only the entries it reviewed. A flagged entry skipped for cooldown keeps the rule the
+            # gate applies with no advisor, whatever the verdict on the others (review 2026-12-20).
+            advised = {e.id for e in to_advise} if mode == "flagged" else set()
+            for eid in res.flagged:
+                if eid not in advised:
+                    p = res.scores[eid]["p_conflict"]
+                    if calibrated or p >= min_p:
+                        conflicts.add(eid)
+                        res.notes.append(f"{eid}: flagged at p={p}, not reviewed by the advisor (cooldown); kept")
             if res.advisor["verdict"] in ("conflict", "supersede_proposed"):
-                conflicts |= set(res.advisor["entry_ids"]) or set(res.flagged)
+                conflicts |= set(res.advisor["entry_ids"]) or (set(res.flagged) & advised if mode == "flagged" else set(res.flagged))
             else:
                 # A consistent verdict clears model flags (Tier 0 trips remain), except where the advisor may have
                 # been talked out of a user rule: its payload carries agent entries and up to 8000 chars of
@@ -598,11 +658,18 @@ class GatePipeline:
             if res.advisor and res.advisor.get("verdict") == "consistent" and res.first_mutating_write and res.advisor.get("next_step"):
                 res.notes.append("first-write advisor: " + res.advisor["next_step"])
             return res
+        adv = res.advisor or {}
+        adv_ids = set(adv.get("entry_ids") or res.flagged) if adv.get("verdict") in ("conflict", "supersede_proposed") else set()
+
+        def _model_detail(eid: str) -> str:
+            # the advisor's reason is about the entries it held in conflict; any other entry (kept on its score while
+            # on cooldown, or held as a user rule) must not be cited with a "consistent" reason, which can name a route
+            if eid in adv_ids and adv.get("reason"):
+                return str(adv["reason"])
+            return f"conflict probability {res.scores.get(eid, {}).get('p_conflict')} (not reviewed by the advisor)" \
+                if eid not in adv_ids else f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}"
         trips_for_citation = [t for t in res.trips if t.entry_id in conflicts] + [
-            Trip(eid, "model", (res.advisor or {}).get("reason") or f"conflict probability {res.scores.get(eid, {}).get('p_conflict')}")
-            for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
-        citation = format_citation(by_id, trips_for_citation, (res.advisor or {}).get("next_step", ""))
-        res.reason = citation
+            Trip(eid, "model", _model_detail(eid)) for eid in conflicts if not any(t.entry_id == eid for t in res.trips)]
         enforce = bool(self.g.get("enforce", True))
         user_backed = any(by_id[e].user_authority for e in conflicts if e in by_id)
         tripped = {t.entry_id for t in res.trips}
@@ -614,12 +681,17 @@ class GatePipeline:
         capped = [e for e in conflicts if int(per_entry.get(e, 0)) >= cap]
         if enforce and hard and denies < budget and not capped:
             res.decision = "deny"
+            res.reason = format_citation(by_id, trips_for_citation, deny=True)
             self.store.set_state(session_id, "denies", denies + 1)
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
         else:
             res.decision = "advisory"
+            # an advisory goes through, so a next step is guidance, not a detour; a first-write briefing's next step
+            # was written for a call it judged consistent and never belongs in a conflict citation
+            res.reason = format_citation(by_id, trips_for_citation,
+                                         adv.get("next_step", "") if adv.get("mode") == "flagged" else "")
             if capped:
                 res.notes.append(f"cap_reached for {capped}; allowing with citation")
             if denies >= budget:

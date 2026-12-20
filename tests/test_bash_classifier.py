@@ -1,7 +1,7 @@
 """Appendix A acceptance cases (DESIGN.md)."""
 import pytest
 
-from epistemic_monitor.bash_classifier import classify
+from epistemic_monitor.bash_classifier import NO_SOURCE_WRITE, classify
 
 CASES = [
     ('sed -i "s/pymongo/psycopg/" src/db/client.py', "writes_source"),
@@ -51,3 +51,30 @@ def test_classification(command, expected):
 def test_paths_are_reported():
     c = classify("cp templates/mongo_client.py src/db/client.py")
     assert "src/db/client.py" in c.paths and "copy_move" in c.rules
+
+
+def test_inplace_and_python_writes_name_their_files():
+    """2026-12-20: a path-scoped entry never saw these, so they were the cheap detour around a denied Edit."""
+    assert classify("sed -i 's/a/b/' src/auth.py").paths == ["src/auth.py"]
+    assert classify("sed -i.bak -e s/a/b/ auth.py lib/x.py && ls").paths == ["auth.py", "lib/x.py"]
+    assert classify("perl -pi -e 's/a/b/' auth.py").paths == ["auth.py"]
+    assert classify("python3 -c \"open('auth.py','w').write('x')\"").paths == ["auth.py"]
+    assert classify("sed -i s/a/b/ /tmp/x").paths == []
+    assert classify("sed -n 1,5p auth.py").verdict == NO_SOURCE_WRITE
+
+
+def test_inplace_parser_review_2026_12_20():
+    assert classify("sed -i '' 's/a/b/' src/x.py").paths == ["src/x.py"]           # macOS empty suffix
+    for c in ("sed -i 's/a|b/c/' src/x.py", "sed -i 's/a;b/c/' src/x.py",          # quoted separators
+              "sed -e 's/a/b/' -i src/x.py", "sed --in-place 's/a/b/' src/x.py",
+              "perl -pie 's/a/b/' src/x.py", "perl -0777 -pi -e 's/a/b/' src/x.py"):
+        assert "src/x.py" in classify(c).paths, c
+    assert classify("perl -Mstrict -e 1 x.pl").verdict == NO_SOURCE_WRITE
+
+
+def test_inplace_parser_is_bounded():
+    import time
+    t = time.monotonic()
+    for c in ("sed -i x " * 1000, "sed -i 's/a/b/' src/x.py && echo \"" + "use sed to fix " * 1500 + "\""):
+        classify(c)
+    assert time.monotonic() - t < 1.0
