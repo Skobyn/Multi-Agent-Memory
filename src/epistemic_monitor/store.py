@@ -379,6 +379,33 @@ class LedgerStore:
             self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
                                (session_id, key, json.dumps(value), now_iso()))
 
+    # ------------------------------------------------------------ unresolved replacements (CertMem, 2612.24625)
+    def note_possible_replacement(self, old_id: str, new_ids: list[str]) -> None:
+        """Record that a user entry ``old_id`` was claimed superseded by the extractor, the supersession was refused,
+        and user entries ``new_ids`` were added in the same pass. Both stay active; only the user can settle it."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT value FROM session_state WHERE session_id=? AND key=?",
+                                     (PROJECT_STATE, POSSIBLE_REPLACEMENTS)).fetchone()
+            pairs = {k: v for k, v in (json.loads(row[0]) if row else {}).items()
+                     if _settled_user_entry(self.get_entry(k))}   # prune pairs the user already settled
+            pairs[old_id] = sorted(set(pairs.get(old_id, [])) | set(new_ids), key=_id_num)[-10:]
+            self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
+                               (PROJECT_STATE, POSSIBLE_REPLACEMENTS, json.dumps(pairs), now_iso()))
+
+    def unresolved_replacements(self) -> list[tuple[Entry, list[Entry]]]:
+        """(older user entry, newer user entries that may replace it) where all are still active, user-authority and
+        verified. Empty once the user supersedes or retires either side."""
+        out: list[tuple[Entry, list[Entry]]] = []
+        for old_id, new_ids in (self.get_state(PROJECT_STATE, POSSIBLE_REPLACEMENTS, {}) or {}).items():
+            old = self.get_entry(old_id)
+            if not _settled_user_entry(old):
+                continue
+            peers = [n for n in (self.get_entry(i) for i in new_ids) if _settled_user_entry(n)]
+            if peers:
+                out.append((old, peers))
+        return out
+
     def append_state(self, session_id: str, key: str, item: Any, cap: int) -> None:
         """Append to a list-valued state key in one write transaction, keeping the newest ``cap`` items."""
         with self._conn:
@@ -438,3 +465,16 @@ class LedgerStore:
             except ValueError:
                 continue
         return out
+
+
+PROJECT_STATE = "_project"   # project-wide state rows (selfguard.PROJECT_STATE)
+POSSIBLE_REPLACEMENTS = "possible_replacements"
+
+
+def _id_num(entry_id: str) -> int:
+    tail = entry_id.rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else -1
+
+
+def _settled_user_entry(e: Entry | None) -> bool:
+    return e is not None and e.status == "active" and e.user_authority and not e.evidence_unverified

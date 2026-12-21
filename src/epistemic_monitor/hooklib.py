@@ -48,8 +48,19 @@ def read_payload(stream=None) -> dict[str, Any]:
         return {}
 
 
+CONTEXT_LIMIT = 10000  # Claude Code's cap on a hook's additionalContext
+
+
+def cut_at_line(text: str, limit: int = CONTEXT_LIMIT) -> str:
+    """At most ``limit`` chars, cut at the last line break before it, so a cut never leaves half an entry."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    return text[:cut + 1] if cut > limit // 2 else text[:limit]
+
+
 def additional_context(event: str, text: str) -> dict[str, Any]:
-    return {"hookSpecificOutput": {"hookEventName": HOOK_EVENT_NAMES[event], "additionalContext": text[:10000]}}
+    return {"hookSpecificOutput": {"hookEventName": HOOK_EVENT_NAMES[event], "additionalContext": cut_at_line(text)}}
 
 
 def deny(event: str, reason: str) -> dict[str, Any]:

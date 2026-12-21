@@ -28,7 +28,7 @@ from .extractor import Extractor
 from .calibration import load_calibration
 from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
-from .pinning import render_briefing, render_pinned, render_pinned_ex
+from .pinning import hard_overflow, render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
                          rows_to_turns)
@@ -315,6 +315,8 @@ def _write_if_changed(path: Path, text: str, old: str | None = None) -> bool:
     return True
 
 
+PROJECT = "_project"   # project-wide session state (selfguard.PROJECT_STATE)
+PIN_HARD_OVERFLOW = "pin_hard_overflow"
 _REPINNED_RE = re.compile(r"^- \*\*([A-Z]-\d+)\*\* \[[^\]]*\] \[re-pinned: dropped by compaction\]", re.MULTILINE)
 
 
@@ -333,9 +335,13 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
     active = store.active_entries()
     marks = dropped if dropped is not None else _repinned_ids(cfg)
     pinned, omitted = render_pinned_ex(active, marks, cfg.get("pinning", "max_entries", 25),
-                                       cfg.get("pinning", "max_chars", 10000))
-    if omitted and dropped is not None:  # only on the compaction path, so CLI edits do not spam the log
-        store.log_intervention({"kind": "pin_truncated", "omitted": omitted, "active_entries": len(active)})
+                                       cfg.get("pinning", "max_chars", 10000), emit_cap=hooklib.CONTEXT_LIMIT)
+    hard = hard_overflow(omitted, active)
+    # a cut user rule is logged on every path: it is a loss, not CLI noise
+    if (omitted and dropped is not None) or hard:
+        store.log_intervention({"kind": "pin_truncated", "omitted": omitted, "hard_overflow": hard,
+                                "active_entries": len(active), "pinned_chars": len(pinned)})
+    store.set_state(PROJECT, PIN_HARD_OVERFLOW, hard)
     _write_if_changed(cfg.pinned_path, pinned)
     store.dirty = False
     if cfg.get("pinning", "mirror_memory_md", True):
@@ -353,7 +359,16 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
                             "pending_captures": len(pending), "background_pid": pid, "session_id": _session(payload)})
     write_status(cfg, _session(payload))
     if source == "compact" and cfg.pinned_path.exists():
-        return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
+        out = hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
+        hard = list(store.get_state(PROJECT, PIN_HARD_OVERFLOW, []) or [])
+        noted = set(store.get_state(_session(payload), "pin_overflow_noted", []) or [])
+        if set(hard) - noted:
+            # once per rule per session: the user is the one who can shorten or retire rules
+            store.set_state(_session(payload), "pin_overflow_noted", sorted(noted | set(hard)))
+            out["systemMessage"] = (f"Epistemic monitor: {len(hard)} of your rules did not fit in the context re-injected "
+                                    f"after compaction ({', '.join(hard[:20])}{' …' if len(hard) > 20 else ''}). The gate "
+                                    "still enforces them; shortening or retiring old rules (`/ledger list`) brings them back.")
+        return out
     if not active:
         return None
     if cfg.get("drift", "enabled", False):
@@ -361,7 +376,8 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
         drift_check(store, cfg.cwd, cfg.get("drift", "time_budget_s", 0.2), session_id=_session(payload))
         active = store.active_entries()
     orphaned = store.needs_review()
-    text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000))
+    text = render_briefing(active, orphaned, cfg.get("pinning", "max_entries", 25), cfg.get("pinning", "max_chars", 10000),
+                           emit_cap=hooklib.CONTEXT_LIMIT)
     return hooklib.additional_context("session_start", text)
 
 
@@ -575,6 +591,8 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     output: dict[str, Any] | None = None
     if result.decision == "deny":
         output = hooklib.deny("pre_tool_use", result.reason)
+        if result.user_note:
+            output["systemMessage"] = result.user_note
     elif result.decision == "advisory":
         output = hooklib.additional_context("pre_tool_use", result.reason)
     elif result.structural or (result.advisor and result.first_mutating_write and result.advisor.get("next_step")):
@@ -679,11 +697,13 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
                     p, ms = behavior_watch(active, calls, dm)
                     record.update(behavior_watch_p=round(p, 3), behavior_watch_ms=ms)
                     if p >= float(cfg.get("audit", "behavior_watch_threshold", 0.6)):
-                        pinned = cfg.pinned_path.read_text(encoding="utf-8") if cfg.pinned_path.exists() else write_pinned(cfg, store)
-                        output = hooklib.additional_context(
-                            "post_tool_batch",
-                            "Epistemic monitor: the last tool batch appears to conflict with decisions recorded before "
-                            "the context was compacted. Re-read them before continuing:\n\n" + pinned)
+                        preamble = ("Epistemic monitor: the last tool batch appears to conflict with decisions recorded "
+                                    "before the context was compacted. Re-read them before continuing:\n\n")
+                        # rendered to fit beside the preamble, so the transport cut never takes user rules or the tail
+                        pinned = render_pinned(active, _repinned_ids(cfg), cfg.get("pinning", "max_entries", 25),
+                                               cfg.get("pinning", "max_chars", 10000),
+                                               emit_cap=hooklib.CONTEXT_LIMIT - len(preamble))
+                        output = hooklib.additional_context("post_tool_batch", preamble + pinned)
                         record["reinjected"] = True
                 except Exception as e:  # noqa: BLE001
                     record["behavior_watch_error"] = str(e)[:200]

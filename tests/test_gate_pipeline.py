@@ -212,3 +212,35 @@ def test_denied_prior_step_does_not_satisfy_process_falsifier(cfg, store):
     res = pipe.evaluate("Bash", {"command": "git commit -m x"}, "s2",
                         history=[{"tool": "Bash", "command": "pytest -q", "decision": "advisory"}])
     assert res.trips == [] and res.cleared == [e.id]
+
+
+def _pair(store):
+    old = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    new = make_entry(store, statement="Use SQLite as the primary database.")
+    store.note_possible_replacement(old.id, [new.id])
+    return old, new
+
+
+def test_deny_by_a_possibly_replaced_rule_names_the_newer_one_to_the_user_only(cfg, store):
+    old, new = _pair(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(by_id={old.id: 0.97, new.id: 0.05}), llm=None)
+    r = pipe.evaluate("Edit", {"file_path": "src/db.py", "old_string": "a", "new_string": "import sqlite3"}, "s1")
+    assert r.decision == "deny" and r.conflicts == [old.id]          # the decision never changes
+    assert new.id in r.user_note and f"SUPERSEDE {old.id}" in r.user_note
+    assert new.id not in r.reason                                     # the agent's deny text is untouched
+
+
+def test_no_peer_hint_without_a_recorded_pair_or_for_the_newer_rule(cfg, store):
+    old, new = _pair(store)
+    pipe = GatePipeline(store, cfg, dm=FakeDM(by_id={old.id: 0.05, new.id: 0.97}), llm=None)
+    r = pipe.evaluate("Edit", {"file_path": "src/db.py", "old_string": "a", "new_string": "import psycopg"}, "s1")
+    assert r.decision == "deny" and r.user_note == ""   # only the older side of a pair carries a hint
+
+
+def test_no_peer_hint_when_the_newer_entry_is_unverified(cfg, store):
+    old = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    new = make_entry(store, statement="Use SQLite as the primary database.", evidence_unverified=True)
+    store.note_possible_replacement(old.id, [new.id])
+    pipe = GatePipeline(store, cfg, dm=FakeDM(by_id={old.id: 0.97}), llm=None)
+    r = pipe.evaluate("Edit", {"file_path": "src/db.py", "old_string": "a", "new_string": "import sqlite3"}, "s1")
+    assert r.decision == "deny" and r.user_note == ""

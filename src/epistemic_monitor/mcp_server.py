@@ -57,7 +57,8 @@ def call_tool(name: str, args: dict[str, Any], cfg, store: LedgerStore) -> dict[
         active = store.active_entries()
         if not active:
             return _text("The ledger has no active entries for this project.")
-        return _text(render_briefing(active, store.needs_review(), int(args.get("max_entries", 25) or 25), 9000))
+        return _text(render_briefing(active, store.needs_review(), int(args.get("max_entries", 25) or 25), 9000,
+                                     emit_cap=10**9))
     if name == "ledger_status":
         from .cli import _status_dict
         return _text(json.dumps(_status_dict(cfg, store, coverage=False), indent=2))
