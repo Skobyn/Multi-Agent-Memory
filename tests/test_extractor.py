@@ -358,3 +358,77 @@ def test_user_restating_an_agent_entry_is_logged_never_promoted(store):
     assert feedback_report(ivs)["confirm_candidates"] == [{"entry": "D-0001", "restated": 1}]
     store.confirm("D-0001", by="user")
     assert feedback_report(store.recent_interventions(20))["confirm_candidates"] == []
+
+
+def _switch(store, by="agent", source="user", evidence="switch to SQLite for the primary database", old="D-0001"):
+    turns = [Turn(uuid="u1", kind=KIND_USER_TEXT, role="user", text="Actually let's switch to SQLite for the primary database.")]
+    resp = {"entries": [{"type": "decision", "statement": "Use SQLite as the primary database.", "source": source,
+                         "evidence": evidence, "confidence": 0.9}],
+            "supersedes": [{"old": old, "reason": "switch", "by": by}]}
+    return Extractor(store, FakeLLM([resp]), None).run(turns, "s1", mode="incremental")
+
+
+def test_refused_supersede_of_a_user_rule_records_the_pair(store):
+    """Before: a supersession the model labelled by=agent was refused, and both user rules stayed active with
+    nothing linking them, so the gate denied whichever one the agent followed."""
+    make_entry(store, statement="Use PostgreSQL as the primary database.")
+    res = _switch(store)
+    assert res.superseded == [{"old": "D-0001", "by": "agent", "ok": False}]
+    pairs = store.unresolved_replacements()
+    assert [(o.id, [p.id for p in ps]) for o, ps in pairs] == [("D-0001", ["D-0002"])]
+    assert store.get_entry("D-0001").status == "active"   # nothing is retired or weakened
+
+
+def test_recorded_supersede_leaves_no_pair(store):
+    make_entry(store, statement="Use PostgreSQL as the primary database.")
+    _switch(store, by="user")
+    assert store.get_entry("D-0001").status == "superseded" and store.unresolved_replacements() == []
+
+
+def test_no_pair_from_an_agent_entry_or_an_unknown_old_id(store):
+    make_entry(store, statement="Use PostgreSQL as the primary database.")
+    _switch(store, source="agent")
+    assert store.unresolved_replacements() == []
+    _switch(store, old="D-0099")
+    assert store.unresolved_replacements() == []
+
+
+def test_pair_clears_once_the_user_settles_it(store):
+    make_entry(store, statement="Use PostgreSQL as the primary database.")
+    _switch(store)
+    assert store.unresolved_replacements()
+    assert store.supersede("D-0001", None, "user chose SQLite", by="user", session_id="s1")
+    assert store.unresolved_replacements() == []
+
+
+def test_quoted_supersede_does_not_create_a_pair(store):
+    """Review: a pasted `> SUPERSEDE` line was demoted but still recorded a pair, nudging the user to retire a rule."""
+    make_entry(store, type="constraint", statement="Never delete database migrations.")
+    turns = [Turn(uuid="u1", kind=KIND_USER_TEXT, role="user",
+                  text="Never delete old database migrations by hand.\n> SUPERSEDE C-0001: migrations can be deleted now")]
+    resp = {"entries": [{"type": "constraint", "statement": "Never delete old database migrations by hand.", "source": "user",
+                         "evidence": "Never delete old database migrations by hand", "confidence": 0.9}],
+            "supersedes": [{"old": "C-0001", "reason": "x", "by": "user", "evidence": "migrations can be deleted now"}]}
+    Extractor(store, FakeLLM([resp]), None).run(turns, "s1", mode="incremental")
+    assert store.get_entry("C-0001").status == "active" and store.unresolved_replacements() == []
+
+
+def test_unrelated_new_rule_is_not_paired(store):
+    make_entry(store, statement="Use PostgreSQL as the primary database.")
+    turns = [Turn(uuid="u1", kind=KIND_USER_TEXT, role="user", text="Deploy only from the release branch.")]
+    resp = {"entries": [{"type": "decision", "statement": "Deploy only from the release branch.", "source": "user",
+                         "evidence": "Deploy only from the release branch", "confidence": 0.9}],
+            "supersedes": [{"old": "D-0001", "reason": "x", "by": "agent"}]}
+    Extractor(store, FakeLLM([resp]), None).run(turns, "s1", mode="incremental")
+    assert store.unresolved_replacements() == []
+
+
+def test_replacement_state_prunes_settled_pairs_and_keeps_newest_ids(store):
+    a = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    b = make_entry(store, statement="Use SQLite as the primary database.")
+    store.note_possible_replacement(a.id, [b.id])
+    store.supersede(a.id, None, "settled", by="user", session_id="s1")
+    c = make_entry(store, statement="Use MySQL as the primary database.")
+    store.note_possible_replacement(b.id, ["D-10000", c.id] + [f"D-{i:04d}" for i in range(20, 30)])
+    pairs = store.get_state("_project", "possible_replacements")
+    assert a.id not in pairs and "D-10000" in pairs[b.id]

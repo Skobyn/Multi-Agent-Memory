@@ -107,6 +107,7 @@ class GateResult:
     conflicts: list[str] = field(default_factory=list)
     latency_ms: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    user_note: str = ""   # for the user only (systemMessage), never in the deny text the agent reads
 
     @property
     def max_p_conflict(self) -> float | None:
@@ -123,6 +124,7 @@ class GateResult:
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
             "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
             "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
+            "peer_hint": self.user_note[:500] if self.user_note else None,
         }
 
 
@@ -588,6 +590,24 @@ class GatePipeline:
             res.notes.append(f"no longer active when the call was decided: {','.join(sorted(gone))}")
         return conflicts - gone
 
+    def _peer_hint(self, conflicts: set[str]) -> str:
+        """Name, to the user, a newer user rule that may replace a cited one (a supersession the extractor claimed but
+        could not record). Deny text is untouched: the agent cannot settle a user entry, and a hint there invites a
+        detour (arXiv 2611.37500). Never changes the decision."""
+        try:
+            pairs = self.store.unresolved_replacements()
+        except Exception:  # noqa: BLE001 - a hint, never a reason to fail the gate
+            return ""
+        lines = []
+        for old, peers in pairs:
+            if old.id in conflicts:
+                ids = [p.id for p in peers if p.id not in conflicts]
+                if ids:
+                    lines.append(f"Epistemic monitor: denied by your rule {old.id}, which your newer rule "
+                                 f"{', '.join(ids)} may have replaced (no supersession was recorded). If it did, say "
+                                 f"`SUPERSEDE {old.id}: <reason>`.")
+        return "\n".join(lines)
+
     def _decide(self, res: GateResult, by_id: dict[str, Entry], conflicts: set[str], session_id: str,
                 history: list[dict[str, Any]]) -> GateResult:
         if conflicts:
@@ -618,6 +638,7 @@ class GatePipeline:
             for e in conflicts:
                 per_entry[e] = int(per_entry.get(e, 0)) + 1
             self.store.set_state(session_id, "entry_denies", per_entry)
+            res.user_note = self._peer_hint(conflicts)
         else:
             res.decision = "advisory"
             if capped:

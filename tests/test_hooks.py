@@ -495,3 +495,59 @@ def test_pin_refresh_keeps_a_symlinked_memory_md_and_its_mode(cfg, store, tmp_pa
     assert cfg.memory_md_path.is_symlink() and "D-0001" in real.read_text()
     assert real.stat().st_mode & 0o777 == 0o600 and not list(real.parent.glob(".*.tmp"))
     assert hooks._repinned_ids(cfg) == set()      # a statement cannot plant a re-pinned mark on a line of its own
+
+
+def _many_long_user_rules(store, n=40):
+    for i in range(n):
+        make_entry(store, type="constraint", statement=f"Never touch module m{i:02d} without asking. " + "y" * 200,
+                   rationale="r" * 120, evidence=f"never touch m{i:02d}")
+
+
+def test_pin_over_the_context_limit_keeps_tail_and_tells_the_user_once(cfg, store, monkeypatch):
+    _many_long_user_rules(store)
+    store.close()
+    _offline(monkeypatch)
+    monkeypatch.setenv("EPISTEMIC_AUDIT_ENTAILMENT_CHECK", "false")
+    _run("post_compact", {"trigger": "auto", "compact_summary": "nothing", "session_id": "s1"}, cfg)
+    out = _run("session_start", {"source": "compact", "session_id": "s1"}, cfg)
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert len(ctx) <= hooklib.CONTEXT_LIMIT and "user rules not shown" in ctx and "the gate still enforces" in ctx
+    rec = _logged(cfg, "pin_truncated")[-1]
+    assert rec["hard_overflow"] and set(rec["hard_overflow"]) <= set(rec["omitted"])
+    assert all(i in ctx for i in rec["hard_overflow"])
+    assert "did not fit" in out["systemMessage"] and rec["hard_overflow"][0] in out["systemMessage"]
+    _run("post_compact", {"trigger": "auto", "compact_summary": "nothing", "session_id": "s1"}, cfg)
+    again = _run("session_start", {"source": "compact", "session_id": "s1"}, cfg)
+    assert "did not fit" not in (again.get("systemMessage") or "")
+
+
+def test_behavior_watch_reinjection_fits_with_its_preamble(cfg, store, monkeypatch):
+    _many_long_user_rules(store)
+    store.close()
+    _offline(monkeypatch, dm=FakeDM(default=0.9))
+    _run("pre_compact", {"trigger": "auto", "transcript_path": str(OLD)}, cfg)
+    _run("post_compact", {"trigger": "auto", "compact_summary": "x"}, cfg)
+    out = _run("post_tool_batch", {"tool_calls": [{"tool_name": "Bash", "tool_input": {"command": "ls"}}]}, cfg)
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert len(ctx) <= hooklib.CONTEXT_LIMIT and ctx.rstrip().splitlines()[-1].endswith("run `/ledger list` to read them.")
+
+
+def test_additional_context_cuts_at_a_line_break():
+    text = "\n".join(f"line {i} " + "x" * 90 for i in range(200))
+    ctx = hooklib.additional_context("session_start", text)["hookSpecificOutput"]["additionalContext"]
+    assert len(ctx) <= hooklib.CONTEXT_LIMIT and ctx.endswith("\n")
+
+
+def test_peer_hint_reaches_the_user_only(cfg, store, monkeypatch):
+    old = make_entry(store, statement="Use PostgreSQL as the primary database.")
+    new = make_entry(store, statement="Use SQLite as the primary database.")
+    store.note_possible_replacement(old.id, [new.id])
+    store.close()
+    _offline(monkeypatch, dm=FakeDM(by_id={old.id: 0.97, new.id: 0.05}))
+    out = _run("pre_tool_use", {"tool_name": "Edit", "session_id": "s1",
+                                "tool_input": {"file_path": "src/db.py", "old_string": "a", "new_string": "import sqlite3"}}, cfg)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert new.id in out["systemMessage"] and new.id not in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert _logged(cfg, "gate")[-1]["peer_hint"]
+    brief = _run("session_start", {"source": "startup", "session_id": "s2"}, cfg)["hookSpecificOutput"]["additionalContext"]
+    assert "may have replaced" not in brief and "SUPERSEDE D-0001" not in brief   # the agent cannot settle it

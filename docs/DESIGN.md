@@ -876,3 +876,19 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-21): the pin fits the context limit; refused supersessions reach the user
+
+Details in [`RESEARCH-2026-12-21.md`](RESEARCH-2026-12-21.md).
+
+- **Emit cap (§7 step 3).** The hard tier stays exempt from the pin's own caps (`max_entries`, `max_chars`), but
+  not from Claude Code's 10,000-character limit on `additionalContext`, which used to cut it mid-line with no
+  trace. `render_pinned_ex(emit_cap=…)` first shortens hard lines to id, type, provenance, marks and statement.
+  If the pin still does not fit, it drops whole lines, soft before hard. The tail names every cut id, and the hard
+  ids are marked as still enforced by the gate. The cut is logged as `pin_truncated.hard_overflow`, and the user is
+  told once per session after a compaction.
+- **Unresolved replacements (§3, §8).** A refused supersession of an active, verified user entry, in a pass that
+  added a verified user entry of the same type, is recorded as a possible replacement. A deny that cites the older
+  entry names the newer one to the user in a `systemMessage`; the agent's deny text and the decision are
+  unchanged. A demoted (quoted) claim, a chunk with third-party text, or an unrelated new entry records nothing.
+  Only the user's `SUPERSEDE` settles a pair.
