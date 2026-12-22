@@ -876,3 +876,14 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-22): a revised rule replaces the old one
+
+From `docs/RESEARCH-2026-12-22.md` (2612.33038, 2612.34037, 2612.34253). `Extractor._apply` resolves the authority of
+a reply's supersessions first. Entries that will be retired are left out of every dedup check and out of new
+entries' `depends_on`. A candidate that is a near-duplicate of one of them is its replacement and is passed to
+`store.supersede` as the new id. The old entry is retired only once that replacement is recorded; otherwise it stays
+and `supersede_held` is logged. A user-authority entry can only be replaced by a user-sourced candidate whose quote
+is the user's own words (`replacement_refused`). A reply with no near-duplicate candidate retires as before. The
+extractor sees up to 300 active entries (was 80, in id order, which hid process rules first). Past that, user rules
+are kept first and `ledger_block_truncated` is logged once per run.

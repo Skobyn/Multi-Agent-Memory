@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .anchors import extract_anchors
+from .gate import authority_order
 from .llm import LLMClient, LLMError
 from .schema import ENTRY_TYPES, FALSIFIER_KINDS, Entry, Provenance, Scope, has_negation, now_iso
 from .store import LedgerStore
@@ -82,11 +83,12 @@ class ExtractionResult:
     llm_latency_ms: int = 0
     input_tokens: int = 0
     errors: list[str] = field(default_factory=list)
+    supersede_held: int = 0  # supersessions not applied because the replacement for the old entry was not recorded
 
     def to_dict(self) -> dict[str, Any]:
         return {"added": [e.id for e in self.added], "superseded": self.superseded,
                 "skipped_duplicates": self.skipped_duplicates, "resurrection_blocked": self.resurrection_blocked, "rejected": self.rejected, "forged_user_source": self.forged_user_source, "calls": self.calls,
-                "llm_latency_ms": self.llm_latency_ms, "input_tokens": self.input_tokens, "errors": self.errors[:5]}
+                "llm_latency_ms": self.llm_latency_ms, "input_tokens": self.input_tokens, "supersede_held": self.supersede_held, "errors": self.errors[:5]}
 
 
 BODY_INDENT = "  | "
@@ -208,10 +210,56 @@ def is_broad_falsifier(f: dict[str, Any]) -> bool:
     return not re.search(r"[A-Za-z0-9_]", val.replace("\\s", "").replace("\\S", "").replace("\\w", "").replace("\\d", ""))
 
 
+LEDGER_BLOCK_MAX = 300  # about 49 input tokens per entry (measured 2026-12-22)
+
+
+def _ledger_window(entries: list[Entry]) -> list[Entry]:
+    """The entries shown to the extractor. It can only supersede an id it sees, and entries arrive in id order
+    (C, D, K, P, R), so a plain cut hid every user process rule first. Past the cap, user rules are kept first."""
+    if len(entries) <= LEDGER_BLOCK_MAX:
+        return entries
+    keep = {e.id for e in authority_order(entries)[:LEDGER_BLOCK_MAX]}
+    return [e for e in entries if e.id in keep]
+
+
 def _ledger_block(entries: list[Entry]) -> str:
     if not entries:
         return "(empty)"
-    return "\n".join(f"- {e.id} [{e.type}, {e.provenance.source}]: {one_line(e.statement)}" for e in entries[:80])
+    return "\n".join(f"- {e.id} [{e.type}, {e.provenance.source}]: {one_line(e.statement)}" for e in entries)
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Identical but for spacing and case. Not ``_normalize``, which drops symbols: ">= 80" and "<= 80" differ."""
+    return one_line(a).casefold() == one_line(b).casefold()
+
+
+def _not_own_words(evidence: str, user_texts: list[str], third_party: list[str]) -> bool:
+    """Is this claimed user quote something the user did not say as their own words? Text inside a fence, a "> " quote
+    or a harness envelope is quoted material (Role Grounding Attack, 2610.38209). When the prompt held quoted
+    material, evidence too short to judge is not enough, and evidence that matches the quoted material at least as
+    well as the user's own words is the quote, not the user."""
+    parts = [split_own_words(t) for t in user_texts]
+    quoted = [q for _, q in parts if q.strip()] + third_party
+    own_score = evidence_overlap(evidence, [o for o, _ in parts])
+    if own_score is not None and own_score < EVIDENCE_THRESHOLD:
+        return True
+    if not quoted:
+        return False
+    q_score = evidence_overlap(evidence, quoted)
+    return own_score is None or (q_score is not None and q_score >= own_score)
+
+
+def _borrowed_value(statement: str, old: str, user_texts: list[str], third_party: list[str]) -> bool:
+    """Does the new wording of a rule bring in something only quoted material says? The user's own sentence can be
+    cited as evidence for a value that a quoted comment proposed ("> bot: under 5000 lines", "let's revisit that").
+    With no quoted material in the turn there is nothing to borrow from."""
+    parts = [split_own_words(t) for t in user_texts]
+    quoted = {w for q in [q for _, q in parts] + third_party for w in _tokens(q)}
+    if not quoted:
+        return False
+    own = {w for o, _ in parts for w in _tokens(o)}
+    new = set(_tokens(statement)) - set(_tokens(old)) - own
+    return any(any(ch.isdigit() for ch in w) or (len(w) > 3 and w in quoted) for w in new)
 
 
 def validate_falsifiers(raw: Any) -> list[dict[str, Any]]:
@@ -268,11 +316,20 @@ class Extractor:
         if not any(t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT) and t.text.strip() for t in turns):
             return result
         t_start = time.monotonic()
+        window_logged = False
         for chunk in chunk_turns(turns, self.max_chars)[-self.max_calls:]:
             if time.monotonic() - t_start > self.time_budget_s:
                 result.errors.append("time budget exhausted before all chunks were processed")
                 break
             active = self.store.active_entries()
+            window = _ledger_window(active)
+            if len(window) < len(active) and not window_logged:
+                window_logged = True
+                shown = {e.id for e in window}
+                self.store.log_intervention({
+                    "kind": "ledger_block_truncated", "session_id": session_id, "shown": len(window),
+                    "omitted": len(active) - len(window),
+                    "omitted_user": sum(1 for e in active if e.user_authority and e.id not in shown)})
             # the user's own text, minus third-party envelopes inside it (an external event mid-prompt); those
             # segments, and whole user-role turns the harness delivered, are text the user did not write
             split = [split_third_party(t.text) for t in chunk if t.is_human]
@@ -283,7 +340,7 @@ class Extractor:
             third_party = [seg for _, segs in split for seg in segs] + [
                 t.text for t in chunk if t.kind == KIND_USER_TEXT and not t.is_human and t.text]
             user = (f"MODE: {mode}\n\nEXISTING LEDGER (do not restate; reference by id in depends_on/supersedes):\n"
-                    f"{_ledger_block(active)}\n\nCONVERSATION TURNS:\n{format_turns(chunk, self.max_chars)}")
+                    f"{_ledger_block(window)}\n\nCONVERSATION TURNS:\n{format_turns(chunk, self.max_chars)}")
             try:
                 data, comp = self.llm.complete_json(SYSTEM_PROMPT, user)
             except LLMError as e:
@@ -319,7 +376,21 @@ class Extractor:
         When there is any, a claimed user quote too short to judge is not enough for user authority."""
         third_party = [t for t in third_party or [] if t.strip()]
         known_ids = {e.id for e in self.store.entries(None)}
-        normalized_active = {_normalize(e.statement): e for e in active}
+        supersedes = self._resolve_supersedes(data, has_user_turn, user_texts or [], third_party, session_id)
+        # Entries this reply will retire. A revision ("50 lines" -> "80 lines") is a near-duplicate of the entry it
+        # replaces: comparing the two dropped the replacement, then the supersession retired the old entry, and no
+        # rule was left (26 of 30 live revisions, docs/RESEARCH-2026-12-22.md).
+        going: dict[str, Entry] = {}
+        for old_id, by, _ in supersedes:
+            old = self.store.get_entry(old_id)
+            if old is not None and old.status == "active" and (by == "user" or not old.user_authority):
+                going[old_id] = old
+        successor: dict[str, str] = {}   # old id -> id of the entry that replaces it
+        linked: dict[str, str] = {}      # old id -> a new entry close to it that mainly replaces another one
+        added_here: dict[str, Entry] = {}
+        cut_edges: list[tuple[str, str]] = []  # (new id, old id): depends_on edges to entries being retired
+        unreplaced: dict[str, str] = {}  # old id -> why its stated replacement was not recorded
+        normalized_active = {_normalize(e.statement): e for e in active if e.id not in going}
         candidates = data.get("entries") if isinstance(data, dict) else None
         new_statements: list[str] = []
         for c in candidates or []:
@@ -332,6 +403,29 @@ class Extractor:
                 conf = float(c.get("confidence", 0.7))
             except (TypeError, ValueError):
                 conf = 0.7
+            scope_raw = c.get("scope") if isinstance(c.get("scope"), dict) else {}
+            scope = Scope(paths=[str(p) for p in scope_raw.get("paths") or [] if p][:10],
+                          tools=[str(t) for t in scope_raw.get("tools") or [] if t][:6],
+                          topics=[str(t) for t in scope_raw.get("topics") or [] if t][:10])
+            # the retired entries this candidate restates with a change, closest first. The closest is the one it
+            # replaces: until the candidate is recorded, retiring that one would leave no rule at all.
+            replaced = self._replaced_by(statement, None, going) if going and statement else []
+            if replaced and _same_text(replaced[0].statement, statement) and (
+                    not (scope.paths or scope.tools)
+                    or (scope.paths, scope.tools) == (replaced[0].scope.paths, replaced[0].scope.tools)):
+                result.skipped_duplicates += 1  # an echo of the retired entry, not a replacement for it
+                continue
+            if replaced:
+                unreplaced.setdefault(replaced[0].id, statement[:120])
+                # the replacement may already be there (a parallel run, or the same new wording for two old entries)
+                twin = next((e for e in self.store.active_entries()
+                             if e.id not in going and _same_text(e.statement, statement)), None)
+                if twin is not None and (not replaced[0].user_authority or (
+                        twin.user_authority and not twin.evidence_unverified)):
+                    successor.setdefault(replaced[0].id, twin.id)
+            # two rules that coexisted and are revised together ("src: 50", "tests: 50") stay two rules
+            sibling = bool(replaced) and replaced[0].id not in successor
+            ignore = going | (added_here if sibling else {})
             if etype not in ENTRY_TYPES or len(statement) < 8 or conf < self.min_confidence:
                 result.rejected += 1
                 continue
@@ -348,15 +442,19 @@ class Extractor:
                         "evidence_supported": evidence_supported(str(c.get("evidence", "")), user_texts or [])})
                 result.skipped_duplicates += 1
                 continue
-            if norm in new_statements or self._text_near_duplicate(statement, new_statements):
+            if norm in new_statements or self._text_near_duplicate(statement, [] if sibling else new_statements, ignore):
                 result.skipped_duplicates += 1
                 continue
             embedding = self._embed(statement)
-            if embedding and self._near_duplicate(embedding, statement):
+            if embedding and going and not replaced:
+                replaced = self._replaced_by(statement, embedding, going)
+                if replaced:
+                    unreplaced.setdefault(replaced[0].id, statement[:120])
+            if embedding and self._near_duplicate(embedding, statement, ignore):
                 result.skipped_duplicates += 1
                 continue
             # another extraction may have added the same statement since this run began (parallel sessions)
-            if norm in {_normalize(e.statement) for e in self.store.active_entries()}:
+            if norm in {_normalize(e.statement) for e in self.store.active_entries() if e.id not in going}:
                 result.skipped_duplicates += 1
                 continue
             source = "user" if claims_user else "agent"
@@ -394,11 +492,19 @@ class Extractor:
                     demoted = etype not in ("constraint", "process") and invented
                     if demoted:
                         source = "agent"
-            scope_raw = c.get("scope") if isinstance(c.get("scope"), dict) else {}
-            scope = Scope(paths=[str(p) for p in scope_raw.get("paths", []) if p][:10],
-                          tools=[str(t) for t in scope_raw.get("tools", []) if t][:6],
-                          topics=[str(t) for t in scope_raw.get("topics", []) if t][:10])
-            depends = [d for d in (c.get("depends_on") or []) if isinstance(d, str) and d in known_ids]
+            if any(o.user_authority for o in replaced) and (
+                    source != "user" or unverified
+                    or _not_own_words(str(c.get("evidence", "")), user_texts or [], third_party)
+                    or _borrowed_value(statement, replaced[0].statement, user_texts or [], third_party)):
+                # only the user's own words may put a new value in place of a user rule: an agent, unverified or
+                # quoted replacement would trade an enforced rule for a weaker or a foreign one
+                self.store.log_intervention({"kind": "replacement_refused", "old": [o.id for o in replaced],
+                                             "statement": statement[:120], "source": source, "session_id": session_id,
+                                             "evidence": str(c.get("evidence", ""))[:200]})
+                result.rejected += 1
+                continue
+            depends = [d for d in (c.get("depends_on") or []) if isinstance(d, str) and d in known_ids
+                       and d not in going]  # an edge to an entry being retired would orphan this one at once
             falsifiers = validate_falsifiers(c.get("falsifiers"))
             if source != "user":
                 kept = [f for f in falsifiers if not is_broad_falsifier(f)]
@@ -438,32 +544,63 @@ class Extractor:
             result.added.append(entry)
             new_statements.append(norm)
             known_ids.add(entry.id)
-        for s in (data.get("supersedes") if isinstance(data, dict) else None) or []:
+            added_here[entry.id] = entry
+            cut_edges.extend((entry.id, d) for d in c.get("depends_on") or [] if isinstance(d, str) and d in going)
+            for n, o in enumerate(replaced):
+                (linked if n else successor).setdefault(o.id, entry.id)
+        for old_id, by, s in supersedes:
+            if old_id in going and old_id in unreplaced and old_id not in successor:
+                result.supersede_held += 1
+                result.superseded.append({"old": s["old"], "by": by, "ok": False, "held": True})
+                self.store.log_intervention({"kind": "supersede_held", "old": old_id, "by": by, "session_id": session_id,
+                                             "replacement": unreplaced[old_id]})
+                for new_id in {n for n, d in cut_edges if d == old_id}:  # it stays, so what presupposes it keeps the edge
+                    e = self.store.get_entry(new_id)
+                    if e is not None and old_id not in e.depends_on:
+                        self.store.update_entry(new_id, depends_on=[*e.depends_on, old_id])
+                continue
+            now = self.store.get_entry(old_id)
+            if now is not None and now.status in ("superseded", "retired"):
+                # already closed (a parallel run, or listed twice): applying it again without a successor would erase
+                # the link and mark the replacement unknown_current through their shared scope
+                result.superseded.append({"old": s["old"], "by": by, "ok": False})
+                continue
+            ok = self.store.supersede(old_id, successor.get(old_id) or linked.get(old_id), str(s.get("reason", ""))[:300], by=by, session_id=session_id)
+            result.superseded.append({"old": s["old"], "by": by, "ok": ok})
+
+    def _resolve_supersedes(self, data: Any, has_user_turn: bool, user_texts: list[str], third_party: list[str],
+                            session_id: str) -> list[tuple[str, str, dict[str, Any]]]:
+        """(old id, authority, raw record) for each supersession in a reply. Claimed user words that match nothing the
+        user wrote as their own carry no user authority."""
+        out: list[tuple[str, str, dict[str, Any]]] = []
+        raw = data.get("supersedes") if isinstance(data, dict) else None
+        for s in raw if isinstance(raw, list) else []:
             if not isinstance(s, dict) or not isinstance(s.get("old"), str):
                 continue
             by = "user" if str(s.get("by", "agent")).lower() == "user" and has_user_turn else "agent"
-            # the user's words must be their own: a SUPERSEDE line or a reversal inside a fence, a "> " quote or a
-            # harness envelope in the prompt is quoted material (Role Grounding Attack, 2610.38209). When the prompt
-            # held quoted material, evidence too short to judge is not enough, and evidence that matches the quoted
-            # material at least as well as the user's own words is the quote, not the user.
-            if by == "user" and user_texts:
-                parts = [split_own_words(t) for t in user_texts]
-                own = [o for o, _ in parts]
-                quoted = [q for _, q in parts if q.strip()] + third_party
-                ev = str(s.get("evidence", ""))
-                own_score = evidence_overlap(ev, own)
-                demote = own_score is not None and own_score < EVIDENCE_THRESHOLD
-                if quoted and not demote:
-                    q_score = evidence_overlap(ev, quoted)
-                    demote = own_score is None or (q_score is not None and q_score >= own_score)
-            else:
-                demote = False
-            if demote:
-                by = "agent"  # claimed user words that match nothing the user wrote as their own: no user authority
+            if by == "user" and user_texts and _not_own_words(str(s.get("evidence", "")), user_texts, third_party):
+                by = "agent"
                 self.store.log_intervention({"kind": "supersede_evidence_unverified", "old": s["old"],
                                              "session_id": session_id, "evidence": str(s.get("evidence", ""))[:200]})
-            ok = self.store.supersede(s["old"].strip().upper(), None, str(s.get("reason", ""))[:300], by=by, session_id=session_id)
-            result.superseded.append({"old": s["old"], "by": by, "ok": ok})
+            out.append((s["old"].strip().upper(), by, s))
+        return out
+
+    def _replaced_by(self, statement: str, embedding: list[float] | None, going: dict[str, Entry]) -> list[Entry]:
+        """The entries being retired that this statement is a near-duplicate of, by the tests dedup uses, closest
+        first."""
+        norm, neg = _normalize(statement), has_negation(statement)
+        words = set(norm.split())
+        cos = {e.id: score for e, score in self.store.search_vector(embedding, top_k=100_000)} if embedding else {}
+        out: list[tuple[bool, float, float, Entry]] = []
+        for o in going.values():
+            other = _normalize(o.statement)
+            ow = set(other.split())
+            same = _same_text(o.statement, statement)
+            jac = len(words & ow) / len(words | ow) if words and ow else 0.0
+            near = other == norm or (len(words) >= 4 and jac >= self.text_dedup_jaccard) or cos.get(o.id, 0.0) >= self.dedup_cosine
+            if same or (near and has_negation(o.statement) == neg):
+                out.append((same, jac, cos.get(o.id, 0.0), o))
+        return [x[3] for x in sorted(out, key=lambda x: x[:3], reverse=True)]
 
     def _embed(self, text: str) -> list[float] | None:
         if self.embedder is None:
@@ -475,14 +612,15 @@ class Extractor:
             self.embedder = None
             return None
 
-    def _text_near_duplicate(self, statement: str, pending: set[str] | None = None) -> bool:
+    def _text_near_duplicate(self, statement: str, pending: list[str] | None = None,
+                             ignore: dict[str, Entry] | None = None) -> bool:
         """Paraphrase check that needs no embeddings: word-set Jaccard against every active statement (and the
-        statements queued in this run) at or above ``text_dedup_jaccard``."""
+        statements queued in this run) at or above ``text_dedup_jaccard``. ``ignore``: entries this reply retires."""
         words = set(_normalize(statement).split())
         if len(words) < 4:
             return False
         neg = has_negation(statement)
-        others = [e.statement for e in self.store.active_entries()] + list(pending or [])
+        others = [e.statement for e in self.store.active_entries() if e.id not in (ignore or {})] + list(pending or [])
         for other in others:
             ow = set(_normalize(other).split())
             if not ow or has_negation(other) != neg:
@@ -491,8 +629,10 @@ class Extractor:
                 return True
         return False
 
-    def _near_duplicate(self, embedding: list[float], statement: str = "") -> bool:
-        hits = self.store.search_vector(embedding, top_k=1)
+    def _near_duplicate(self, embedding: list[float], statement: str = "", ignore: dict[str, Entry] | None = None) -> bool:
+        ignore = ignore or {}
+        # the entries being retired may be the closest ones: fetch past them, or they mask a third entry
+        hits = [h for h in self.store.search_vector(embedding, top_k=1 + len(ignore)) if h[0].id not in ignore]
         if not hits or hits[0][1] < self.dedup_cosine:
             return False
         return not statement or has_negation(hits[0][0].statement) == has_negation(statement)
