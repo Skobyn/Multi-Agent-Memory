@@ -876,3 +876,11 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-23): command rules judge one command at a time
+
+From `docs/RESEARCH-2026-12-23.md` (2612.25276, 2612.08369). A `command_regex_forbidden` match may not start in a
+self-contained command (a closed list in `bash_classifier`: `git push`, `gh pr view`, tests, readers) and end in a
+later one. Any other command stays in front of what follows. The whole line must match first, so this only narrows; a
+pattern that names a separator, or a line that cannot be split, is judged whole. A path-scoped user rule's
+forbidden-command falsifier also runs when the matching command names a scoped path without writing it (`git add .env`).

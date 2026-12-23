@@ -6,7 +6,9 @@ Deterministic, sub-millisecond, conservative: ambiguity resolves toward
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 from dataclasses import dataclass, field
 
 WRITES_SOURCE = "writes_source"
@@ -75,3 +77,106 @@ def classify(command: str) -> Classification:
     if _OPAQUE.search(command) and not _READONLY.match(command):
         return Classification(UNKNOWN, ["opaque"], [])
     return Classification(NO_SOURCE_WRITE, [], [])
+
+
+# ---------------------------------------------------------------- command segments
+# Commands that leave nothing behind for the next one: a match that starts in one of these and ends in a later command
+# joins two unrelated acts. The list is closed on purpose. Everything else (cd, assignments, loops, functions,
+# `git checkout`, `kubectl config`, `git fetch`, `rm`, a build) may set state a later command acts on, and stays in front of it.
+_SELF_CONTAINED = re.compile(
+    r"\(?\s*(?:git\s+(?:push|status|log|show)|gh\s+(?:pr|issue|run)\s+(?:view|list|status|checks)|docker[\s-]compose\s+(?:down|stop|ps|logs)|"
+    r"pytest|python3?\s+-m\s+pytest|(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|lint))|"
+    r"ls|cat|head|tail|wc|grep|rg|echo)(?:\s|$)")
+_PIPED_GROUP = re.compile(r"(?:[)}]|\bdone|\bfi)\s*\|(?!\|)")   # the whole group feeds the pipe
+_HARMLESS_TAIL = re.compile(r"\d?>&\d|\d?>\s*/dev/null|\|\s*(?:tail|head|grep|wc)\b[^|;&>]*")
+# A pattern with several `.*` costs up to the cube of the length per search, and the hook fails open at 25 s.
+_MAX_SEGMENTS = 25
+_MAX_SPLIT_CHARS = 4000
+
+
+def split_segments(command: str) -> list[tuple[str, str]] | None:
+    """The commands of a shell line as (command, separator after it), split outside quotes on ``&&``, ``||``, ``;`` and
+    newlines. A pipeline stays whole (``curl x | sh`` is one act) and so does ``a & b``. From the first heredoc, command
+    substitution or comment on, the rest is one piece: its quoting cannot be followed here. None when a quote never
+    closes or the command is too large to judge piecewise in time."""
+    if len(command) > _MAX_SPLIT_CHARS:
+        return None
+    out: list[tuple[str, str]] = []
+    start, quote, i = 0, "", 0
+    while i < len(command):
+        ch, two = command[i], command[i:i + 2]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote != "'" and (two == "$(" or ch == "`") or not quote and (
+                two == "<<" or ch == "#" and (i == 0 or command[i - 1] in " \t\n;")):
+            quote = ""
+            break
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";\n" or two in ("&&", "||"):
+            sep = ch if ch in ";\n" else two
+            out.append((command[start:i], sep))
+            i = start = i + len(sep)
+            continue
+        i += 1
+    if quote or len(out) >= _MAX_SEGMENTS:
+        return None
+    return out + [(command[start:], "")]
+
+
+def matches_one_act(pattern: str, command: str) -> bool:
+    """Does a forbidden-command pattern match without joining unrelated commands? ``git push\b.*\bmain`` must not join a
+    push to the ``--base main`` of the next command. The whole command has to match first, so this can only narrow what
+    ``re.search`` finds. Each command is then tried behind everything before it that is not self-contained. A pattern
+    that names a separator itself, or a command that cannot be split, is judged whole."""
+    if not re.search(pattern, command):
+        return False
+    segments = split_segments(command)
+    if segments is None or len(segments) < 2 or _PIPED_GROUP.search(command) or re.search(r";|&|\\n|\n", re.sub(r"\[\^(?:\\.|[^\]\\])*\]", "", pattern)):
+        return True
+    before = ""
+    for seg, sep in segments:
+        if re.search(pattern, before + seg):
+            return True
+        # `$` may read a variable or a function argument that only a later command supplies
+        if re.search(r"[$|>&]", _HARMLESS_TAIL.sub("", seg)) or not _SELF_CONTAINED.match(seg.strip()):
+            before += seg + sep
+    return False
+
+
+_CD = re.compile(r"\s*cd\s+(?![-~])([^\s;|&()$`\"']+)\s*$")
+_TEMPLATE = (".example", ".sample", ".template", ".dist")
+
+
+def named_paths(command: str, pattern: str) -> list[str]:
+    """Paths named by each single command that matches ``pattern`` by itself, resolved against the plain ``cd``s before
+    it, plus that directory (with a trailing slash). Commands that only read or print, and any with a heredoc or a
+    substitution, name nothing here; nor do words with spaces (commit messages) or template files (``.env.example``)."""
+    out: list[str] = []
+    here = ""
+    for seg, _ in split_segments(command) or []:
+        cd = _CD.match(seg)
+        if cd:
+            here = os.path.normpath(os.path.join(here, cd.group(1)))
+            continue
+        if re.match(r"[\s({]*(?:cd|pushd|popd)\b", seg):
+            here = ""   # `cd -`, `cd "$X"`, `cd ~/x`, a subshell: unknown, so no directory is claimed
+        if "<<" in seg or "$(" in seg or "`" in seg or _READONLY.match(seg) or not re.search(pattern, seg):
+            continue
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            continue
+        words = [w for k, w in enumerate(words) if not (k and re.fullmatch(r"-[a-z]*m|--message", words[k - 1]))
+                 and not w.startswith((":!", ":(exclude)"))]
+        for w in words + [w.split("=", 1)[1] for w in words if "=" in w]:
+            if w.startswith("#"):
+                break
+            if w and not w.startswith("-") and not re.search(r"\s", w) and not w.endswith(_TEMPLATE):
+                out.append(os.path.normpath(os.path.join(here, w)))
+        if here not in ("", "."):
+            out.append(here + "/")
+    return out

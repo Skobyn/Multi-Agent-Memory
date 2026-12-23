@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bash_classifier import WRITES_SOURCE, Classification, classify
+from .bash_classifier import WRITES_SOURCE, Classification, classify, matches_one_act, named_paths
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -193,7 +193,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                 companion = f["requires"].replace("{stem}", Path(change.path).stem)
                 if not (Path(cwd) / companion).exists():
                     trips.append(Trip(entry.id, kind, f"new file {change.path} requires {companion}, which does not exist"))
-            elif kind == "command_regex_forbidden" and change.tool == "Bash" and re.search(f["pattern"], change.command):
+            elif kind == "command_regex_forbidden" and change.tool == "Bash" and matches_one_act(f["pattern"], change.command):
                 trips.append(Trip(entry.id, kind, f"command matches forbidden pattern {f['pattern']!r}"))
             elif kind == "command_requires_prior" and change.tool == "Bash" and re.search(f["pattern"], change.command):
                 window = int(f.get("window", 20))
@@ -204,6 +204,29 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
             # shell_check is Tier 3 only (slow); never evaluated here.
         except (re.error, KeyError) as e:
             trips.append(Trip(entry.id, "falsifier_error", f"{kind}: {e}"))
+    return trips
+
+
+def scoped_command_trips(entry: Entry, change: Change, cwd: str) -> list[Trip]:
+    """Forbidden-command falsifiers of a path-scoped user rule whose path the command names without writing it.
+    ``entry_in_scope`` knows only the paths a command writes, so "never commit .env files", scoped to ``**/.env`` with a
+    ``git add .*\\.env`` pattern, never ran on ``git add .env``. The command that matches must itself name the path. User
+    rules only: a trip denies outright, and an agent's inferred rule should not gain that reach."""
+    if change.tool != "Bash" or not entry.user_authority or not entry.scope.paths \
+            or (entry.scope.tools and change.tool not in entry.scope.tools):
+        return []
+    trips: list[Trip] = []
+    for f in entry.falsifiers:
+        if f.get("kind") != "command_regex_forbidden":
+            continue
+        try:
+            named = next((w for w in (_rel(p, cwd) for p in named_paths(change.command, f["pattern"]))
+                          for g in entry.scope.paths if _match_glob(w, g) or _match_glob(w.rstrip("/") + "/", g)), None)
+            if named:
+                trips.append(Trip(entry.id, "command_regex_forbidden",
+                                  f"command names {named} and matches forbidden pattern {f['pattern']!r}"))
+        except (re.error, KeyError, TypeError) as e:
+            trips.append(Trip(entry.id, "falsifier_error", f"command_regex_forbidden: {e}"))
     return trips
 
 
@@ -261,7 +284,13 @@ def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: 
     if tool == "Bash":
         result.classification = classify(change.command)
     for e in entries:
-        if e.status != "active" or not entry_in_scope(e, change):
+        if e.status != "active":
+            continue
+        if not entry_in_scope(e, change):
+            trips = scoped_command_trips(e, change, cwd)
+            if trips:
+                result.scoped_entries.append(e.id)
+                result.trips.extend(trips)
             continue
         result.scoped_entries.append(e.id)
         trips = evaluate_falsifiers(e, change, cwd, history)
