@@ -23,6 +23,7 @@ from typing import Any
 
 from . import authority
 from .config import Config, claude_config_dir
+from .project import tree_root
 
 PROJECT_STATE = "_project"
 FP_KEY = "config_fingerprint"
@@ -53,8 +54,12 @@ def _config_files(cfg: Config) -> dict[str, str]:
 
 def _settings_files(cfg: Config) -> set[str]:
     ccd = claude_config_dir()
-    return {_real(cfg.cwd / ".claude" / "settings.json"), _real(cfg.cwd / ".claude" / "settings.local.json"),
-            _real(ccd / "settings.json"), _real(ccd / "settings.local.json")}
+    dirs = [cfg.cwd / ".claude", ccd]
+    if cfg.session_dir is not None:
+        dirs.append(cfg.session_dir / ".claude")   # a session started in a worktree reads that worktree's settings
+    if cfg.call_dir is not None:
+        dirs.append(Path(tree_root(cfg.call_dir, cfg.cwd)) / ".claude")
+    return {_real(d / name) for d in dirs for name in ("settings.json", "settings.local.json")}
 
 
 def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str | None:
@@ -78,7 +83,7 @@ def protected_target(tool: str, tool_input: dict[str, Any], cfg: Config) -> str 
     if not raw:
         return None
     p = Path(raw).expanduser()
-    real = _real(p if p.is_absolute() else cfg.cwd / p)
+    real = _real(p if p.is_absolute() else (cfg.call_dir or cfg.cwd) / p)
     data = _real(cfg.data_dir)
     if real == data or real.startswith(data.rstrip(os.sep) + os.sep):
         return f"the monitor's data directory ({Path(real).name})"

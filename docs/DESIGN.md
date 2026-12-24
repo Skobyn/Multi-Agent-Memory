@@ -52,8 +52,9 @@ the user's repo by default:
   transcripts/<session>.jsonl.gz   # verbatim capture at PreCompact / SessionEnd
 ```
 
-`<project-slug>` is the same slug Claude Code uses for `~/.claude/projects/` (cwd with
-non-alphanumerics replaced by `-`). An optional human-readable export `docs/DECISIONS.md`
+`<project-slug>` is the slug Claude Code uses for `~/.claude/projects/` (non-alphanumerics replaced by `-`), taken
+from the directory the session started in, with a linked git worktree mapped to its main checkout. It does not
+follow `cd` (addendum 2026-12-24). An optional human-readable export `docs/DECISIONS.md`
 can be written into the repo on request; it is never the source of truth.
 
 Reuse from v0.1: `archive.py` (SQLite + FTS5 + sqlite-vec with fallback) and `search.py`
@@ -140,7 +141,8 @@ dependency) or `unknown_current` (same scope, no explicit edge), and are surface
 | `SubagentStop` | `turn_check.py --subagent` | `agent_transcript_path` (verified in 2.1.312: the payload also carries `agent_id`, `agent_type`, `transcript_path`, `stop_hook_active`); the report is the `SubagentHandback` message, else the last assistant text | `decision: "block"` + reason if the subagent's result contradicts an entry; `SUPERSEDE` lines carry agent authority | ≤20 s |
 
 Notes verified from docs: exit code 2 blocks on blockable events regardless of JSON;
-`PreCompact` cannot inject context (hence `SessionStart[compact]`); `PostCompact` cannot edit
+`PreCompact` cannot add context: its stdout becomes instructions for the summary, which this plugin leaves unused on
+purpose (`RESEARCH-2026-12-24.md`), hence `SessionStart[compact]`; `PostCompact` cannot edit
 the summary; `Stop` has an 8-consecutive-block cap (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`);
 `additionalContext` is capped at 10,000 chars; the transcript file "may lag" and may lack the
 final message at `Stop` time, so `last_assistant_message` is used there; hooks on the same event
@@ -876,3 +878,19 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-24): one project, one ledger; corrections carry the stopped call
+
+From `docs/RESEARCH-2026-12-24.md`. The ledger, project config, drift and selfguard belong to the session's project,
+`CLAUDE_PROJECT_DIR`, not to the hook payload's `cwd`, which follows `cd` and worktree subagents. `project.py` maps a
+linked git worktree to its main checkout by reading git's own files. A session started in a subdirectory keeps that
+subdirectory's ledger. Globs are matched against paths relative to the project root: file paths and Bash write targets
+are resolved against the payload's `cwd` first, and a worktree path is named as in the main checkout. Questions about
+the disk (`is_new_file`, `path_glob_required_with`) use the real path. `tool_history` and `advisor_last_call` are kept
+per working tree; deny budgets stay per session. SessionStart exports `EPISTEMIC_PROJECT_DIR` through
+`CLAUDE_ENV_FILE`, because Bash calls get no `CLAUDE_PROJECT_DIR`. `ledger doctor` lists ledgers that earlier
+versions filed under a subdirectory or worktree; nothing is merged.
+
+When a prompt is the first thing the user says after stopping a tool call, prompt-time extraction runs at once
+(no debounce) and is given the stopped calls (`transcript.interrupted_calls`), so "never touch that file" names the
+file. The extractor prompt treats a correction of the current step alone as transient.

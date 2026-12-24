@@ -100,7 +100,8 @@ class LedgerStore:
         with self._conn:
             self._conn.execute("DELETE FROM entries")
             self._conn.execute("DELETE FROM entries_fts")
-            self._conn.execute("DELETE FROM counters")
+            # counters stay: another process may hold an id it has not written yet, and a reused id overwrites its
+            # entry. next_id skips ids that exist, so a counter that runs ahead only leaves a gap.
         n = 0
         for ev in self.iter_events():
             self._apply_event(ev, record=False)
@@ -186,6 +187,9 @@ class LedgerStore:
 
     def next_id(self, entry_type: str) -> str:
         with self._conn:
+            # take the write lock before reading: sessions in several worktrees share this ledger, and two that read
+            # the same counter would write two entries under one id
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute("SELECT value FROM counters WHERE name=?", (entry_type,)).fetchone()
             n = (row[0] if row else 0) + 1
             # never collide with ids already present (e.g. after a rebuild)
