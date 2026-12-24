@@ -16,6 +16,8 @@ def data_dir(tmp_path, monkeypatch):
     d = tmp_path / "epistemic"
     monkeypatch.setenv("EPISTEMIC_DATA_DIR", str(d))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    for name in ("CLAUDE_PROJECT_DIR", "EPISTEMIC_PROJECT_DIR", "CLAUDE_ENV_FILE"):   # set when run inside a session
+        monkeypatch.delenv(name, raising=False)
     return d
 
 

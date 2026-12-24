@@ -106,8 +106,22 @@ def iter_records(path: str | Path) -> Iterable[dict[str, Any]]:
                 yield r
 
 
+def _last_session_transcript(cfg) -> Path | None:
+    """The transcript of the last session that started, recorded by SessionStart: Claude Code files a worktree
+    session's transcript under the worktree, not under the main checkout the ledger belongs to."""
+    try:
+        raw = json.loads((cfg.data_dir / "status.json").read_text(encoding="utf-8")).get("transcript_path")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return Path(raw) if raw and Path(raw).is_file() else None
+
+
+def _newest(*paths: Path | None) -> Path | None:
+    return max((p for p in paths if p is not None), key=lambda p: p.stat().st_mtime, default=None)
+
+
 def coverage_for(cfg, transcript: str | Path | None = None) -> dict[str, Any] | None:
-    path = Path(transcript) if transcript else latest_transcript(cfg.cwd)
+    path = Path(transcript) if transcript else _newest(latest_transcript(cfg.cwd), _last_session_transcript(cfg))
     if path is None or not path.exists():
         return None
     return gate_coverage(path, iter_records(cfg.interventions_path), cfg.get("gate", "tools", []))

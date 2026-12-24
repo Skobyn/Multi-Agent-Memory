@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .bash_classifier import WRITES_SOURCE, Classification, classify
+from .project import glob_path, is_outside, real_path, tree_root
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -67,6 +68,17 @@ class Change:
     text: str = ""
     command: str = ""
     is_new_file: bool = False
+    targets: list[str] | None = None   # files a Bash command writes, as globs name them; None: ask the classifier
+    base: str = ""                     # on disk, the project root of the checkout this file is in
+    tree: str = ""                     # the linked worktree this change is made in, "" in the project's own checkout
+
+    @property
+    def write_targets(self) -> list[str]:
+        if self.path:
+            return [self.path]
+        if self.tool != "Bash":
+            return []
+        return classify(self.command).paths if self.targets is None else self.targets
 
     @property
     def is_mutating(self) -> bool:
@@ -127,24 +139,25 @@ class GateResult:
 
 
 # ---------------------------------------------------------------- tier 0
-def _rel(path: str, cwd: str) -> str:
-    if not path:
-        return ""
-    try:
-        return os.path.relpath(path, cwd) if os.path.isabs(path) else path
-    except ValueError:
-        return path
+def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str, call_dir: str = "") -> Change:
+    """``cwd`` is the project root that globs are relative to, ``call_dir`` the directory the call runs in."""
+    change = _change(tool, tool_input or {}, cwd, call_dir or cwd)
+    root = tree_root(call_dir or cwd, cwd)
+    change.tree = "" if root == str(cwd) else root
+    return change
 
 
-def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> Change:
-    ti = tool_input or {}
+def _change(tool: str, ti: dict[str, Any], cwd: str, call_dir: str) -> Change:
     if tool == "Bash":
         cmd = str(ti.get("command", ""))
-        return Change(tool=tool, text=cmd, command=cmd)
-    path = _rel(str(ti.get("file_path") or ti.get("notebook_path") or ""), cwd)
+        return Change(tool=tool, text=cmd, command=cmd,
+                      targets=[glob_path(p, cwd, call_dir) for p in classify(cmd).paths])
+    raw = str(ti.get("file_path") or ti.get("notebook_path") or "")
+    path = glob_path(raw, cwd, call_dir)
     if tool == "Write":
-        abs_path = Path(cwd) / path if path and not os.path.isabs(path) else Path(path or "")
-        return Change(tool=tool, path=path, text=str(ti.get("content", "")), is_new_file=bool(path) and not abs_path.exists())
+        return Change(tool=tool, path=path, text=str(ti.get("content", "")),
+                      is_new_file=bool(raw) and not Path(real_path(raw, call_dir)).exists(),
+                      base=tree_root(os.path.dirname(real_path(raw, call_dir)), cwd))
     if tool == "Edit":
         return Change(tool=tool, path=path, text=str(ti.get("new_string", "")))
     if tool == "MultiEdit":
@@ -155,20 +168,25 @@ def change_from_tool_input(tool: str, tool_input: dict[str, Any], cwd: str) -> C
     return Change(tool=tool, path=path, text="")
 
 
-def _match_glob(path: str, glob: str) -> bool:
+def _match_glob(path: str, glob: str, cwd: str = "") -> bool:
+    real = getattr(path, "real", "")
+    if real and cwd and glob.startswith(("/", "~", "../")):
+        # a rule that names a place outside the project-relative view means that place on disk: "/etc/**", or
+        # "../app-release/**" for one particular worktree
+        if glob in ("/*", "/**") and not is_outside(path):
+            return False   # "anywhere on the machine" has never covered the project's own files
+        if not glob.startswith("../"):
+            path, glob = real, os.path.expanduser(glob)
+        elif fnmatch.fnmatch(os.path.relpath(real, cwd) + ("/" if real.endswith("/") else ""), glob):
+            return True   # else compare the mapped path: "../web/**" for a session in a worktree's packages/api
     return fnmatch.fnmatch(path, glob) or fnmatch.fnmatch("./" + path, glob)
 
 
-def entry_in_scope(entry: Entry, change: Change) -> bool:
+def entry_in_scope(entry: Entry, change: Change, cwd: str = "") -> bool:
     if entry.scope.tools and change.tool not in entry.scope.tools:
         return False
     if entry.scope.paths:
-        targets = [change.path] if change.path else []
-        if change.tool == "Bash":
-            targets = classify(change.command).paths
-        if not targets:
-            return False
-        return any(_match_glob(t, g) for t in targets for g in entry.scope.paths)
+        return any(_match_glob(t, g, cwd) for t in change.write_targets for g in entry.scope.paths)
     return True
 
 
@@ -184,14 +202,13 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                     and not re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"required pattern {f['pattern']!r} missing from new file"))
             elif kind == "path_glob_forbidden":
-                paths = [change.path] if change.path else (classify(change.command).paths if change.tool == "Bash" else [])
-                for p in paths:
-                    if _match_glob(p, f["glob"]):
+                for p in change.write_targets:
+                    if _match_glob(p, f["glob"], cwd):
                         trips.append(Trip(entry.id, kind, f"path {p} matches forbidden glob {f['glob']}"))
             elif kind == "path_glob_required_with" and change.tool == "Write" and change.is_new_file and change.path \
-                    and _match_glob(change.path, f["glob"]):
+                    and _match_glob(change.path, f["glob"], cwd):
                 companion = f["requires"].replace("{stem}", Path(change.path).stem)
-                if not (Path(cwd) / companion).exists():
+                if not (Path(change.base or cwd) / companion).exists():
                     trips.append(Trip(entry.id, kind, f"new file {change.path} requires {companion}, which does not exist"))
             elif kind == "command_regex_forbidden" and change.tool == "Bash" and re.search(f["pattern"], change.command):
                 trips.append(Trip(entry.id, kind, f"command matches forbidden pattern {f['pattern']!r}"))
@@ -254,14 +271,15 @@ def is_first_mutating_write(change: Change, history: list[dict[str, Any]]) -> bo
 
 
 def run_tier0(entries: list[Entry], tool: str, tool_input: dict[str, Any], cwd: str,
-              history: list[dict[str, Any]] | None = None, cycle_window: int = 10, stagnation_run: int = 7) -> GateResult:
+              history: list[dict[str, Any]] | None = None, cycle_window: int = 10, stagnation_run: int = 7,
+              call_dir: str = "") -> GateResult:
     history = history or []
-    change = change_from_tool_input(tool, tool_input, cwd)
+    change = change_from_tool_input(tool, tool_input, cwd, call_dir)
     result = GateResult(change=change)
     if tool == "Bash":
         result.classification = classify(change.command)
     for e in entries:
-        if e.status != "active" or not entry_in_scope(e, change):
+        if e.status != "active" or not entry_in_scope(e, change, cwd):
             continue
         result.scoped_entries.append(e.id)
         trips = evaluate_falsifiers(e, change, cwd, history)
@@ -309,6 +327,18 @@ def authority_order(entries: list[Entry]) -> list[Entry]:
     return sorted(newest, key=lambda e: (0 if is_reservable(e) else 1, 0 if e.user_authority else 1))
 
 
+def working_tree(cfg) -> str:
+    """The linked worktree this hook's call runs in, "" in the project's own checkout."""
+    root = tree_root(cfg.call_dir or cfg.cwd, cfg.cwd)
+    return "" if root == str(cfg.cwd) else root
+
+
+def tree_key(key: str, tree: str) -> str:
+    """Session-state key for what belongs to one working tree. A subagent in its own worktree shares the session id:
+    tests it ran there say nothing about the lead's checkout, and its edits are not repeats of the lead's."""
+    return f"{key}:{hashlib.sha256(os.fsencode(tree)).hexdigest()[:12]}" if tree else key
+
+
 # ---------------------------------------------------------------- pipeline
 class GatePipeline:
     def __init__(self, store, cfg, dm=None, llm=None, embedder=None, calibration=None) -> None:
@@ -338,7 +368,7 @@ class GatePipeline:
     # ---- tier 1
     def retrieve(self, entries: list[Entry], change: Change, exclude: set[str]) -> list[Entry]:
         by_id = {e.id: e for e in entries}
-        ordered: list[str] = [e.id for e in entries if entry_in_scope(e, change) and e.scope.paths and e.id not in exclude]
+        ordered: list[str] = [e.id for e in entries if entry_in_scope(e, change, str(self.cfg.cwd)) and e.scope.paths and e.id not in exclude]
         text = (change.text or change.command)[:2000]
         if text.strip():
             try:
@@ -360,7 +390,7 @@ class GatePipeline:
         # global-scope entries (no paths) in scope by tool are candidates too, lowest priority, binding ones first
         # (not by id: the id prefix would put every agent premise P- ahead of a user process step R-)
         for e in authority_order(entries):
-            if e.id not in exclude and e.id not in ordered and not e.scope.paths and entry_in_scope(e, change):
+            if e.id not in exclude and e.id not in ordered and not e.scope.paths and entry_in_scope(e, change, str(self.cfg.cwd)):
                 ordered.append(e.id)
         # Reserve the front of the budget for user rules that limit actions (2608.25553: a verifier with a budget
         # rarely spends it on the memory that states a limit on the tempting action). Keyword hits on agent premises
@@ -370,7 +400,7 @@ class GatePipeline:
         # embedding and global entries.
         # Only entries whose paths match this change: a keyword or embedding hit scoped to other paths (legacy/*) is
         # not a scope match and must not push a user rule out of the budget (review of #27).
-        scoped = [i for i in ordered if by_id[i].scope.paths and entry_in_scope(by_id[i], change)]
+        scoped = [i for i in ordered if by_id[i].scope.paths and entry_in_scope(by_id[i], change, str(self.cfg.cwd))]
         reserved = [i for i in ordered if i not in scoped and is_reservable(by_id[i])][:max(0, reserve)]
         ordered = scoped + reserved + [i for i in ordered if i not in scoped and i not in reserved]
         return [by_id[i] for i in ordered[: int(self.g.get("candidates_max", 6))]]
@@ -466,7 +496,8 @@ class GatePipeline:
         entries = self.store.active_entries()
         t_start = self._t0 = time.monotonic()
         res = run_tier0(entries, tool, tool_input, str(self.cfg.cwd), history,
-                        int(self.g.get("cycle_window", 10)), int(self.g.get("stagnation_run", 7)))
+                        int(self.g.get("cycle_window", 10)), int(self.g.get("stagnation_run", 7)),
+                        call_dir=str(self.cfg.call_dir or self.cfg.cwd))
         res.latency_ms["tier0"] = int((time.monotonic() - t_start) * 1000)
         by_id = {e.id: e for e in entries}
         tripped = {t.entry_id for t in res.trips if t.kind != "falsifier_error"}
@@ -501,7 +532,7 @@ class GatePipeline:
         # Tier 3
         to_advise: list[Entry] = []
         cooldown = int(self.g.get("cooldown_steps", 5))
-        last_calls = {k: v for k, v in (self.store.get_state(session_id, "advisor_last_call", {}) or {}).items()}
+        last_calls = {k: v for k, v in (self.store.get_state(session_id, tree_key("advisor_last_call", res.change.tree), {}) or {}).items()}
         step = len(history)
         for e in candidates:
             if e.id in res.flagged or e in auth_shaped:
@@ -521,7 +552,7 @@ class GatePipeline:
             if mode == "flagged":   # the first-write briefing is not a conflict review and must not put entries on cooldown
                 for e in to_advise:
                     last_calls[e.id] = step
-                self.store.set_state(session_id, "advisor_last_call", last_calls)
+                self.store.set_state(session_id, tree_key("advisor_last_call", res.change.tree), last_calls)
 
         # Model-based conflicts
         min_p = float(self.g.get("enforce_uncalibrated_min_p", 0.9))

@@ -6,10 +6,12 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import Config, load_config
+from .config import Config, claude_config_dir, load_config, project_slug
+from .project import worktree_dirs
 
 KEY_VARS = ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 
@@ -24,6 +26,39 @@ def _timed(fn):
     return out, int((time.monotonic() - t0) * 1000)
 
 
+def _names_subdirectory(root: Path, suffix: str) -> bool:
+    """Is ``suffix`` the slug of a directory that exists below ``root``? ``app-mobile`` beside ``app`` is not."""
+    try:
+        children = [d for d in os.scandir(root) if d.is_dir(follow_symlinks=False)]
+    except OSError:
+        return False
+    for d in children:
+        slug = project_slug(d.name)
+        if suffix == slug or (suffix.startswith(slug + "-") and _names_subdirectory(Path(d.path), suffix[len(slug) + 1:])):
+            return True
+    return False
+
+
+def stray_ledgers(cfg: Config, certain: bool = False) -> list[tuple[str, int]]:
+    """Ledgers filed under a path below this project or under one of its worktrees. Reported, never merged: slugs
+    are ambiguous (``app-api`` may be ``app/api`` or a project of its own). ``certain`` keeps only a recorded worktree or an existing subdirectory."""
+    out: list[tuple[str, int]] = []
+    base = claude_config_dir() / "projects"
+    prefix = project_slug(cfg.cwd) + "-"
+    found = {p for p in base.glob(prefix + "*/epistemic/ledger.jsonl")
+             if not certain or _names_subdirectory(cfg.cwd, p.parent.parent.name[len(prefix):])}
+    found |= {base / project_slug(d) / "epistemic" / "ledger.jsonl" for d in worktree_dirs(cfg.cwd)}
+    for path in sorted(p for p in found if p != cfg.ledger_path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                n = sum('"event": "entry_add"' in line and '"source": "user"' in line for line in fh)
+        except OSError:
+            continue
+        if n:
+            out.append((str(path.parent), n))
+    return out
+
+
 def run_checks(cfg: Config) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
 
@@ -32,6 +67,11 @@ def run_checks(cfg: Config) -> list[dict[str, Any]]:
 
     add("python", sys.version_info >= (3, 10), f"{sys.version.split()[0]}")
     add("data dir", True, str(cfg.data_dir), required=False)
+    stray = stray_ledgers(cfg)
+    if stray:
+        add("other ledgers", None, "earlier versions kept a separate ledger per subdirectory or worktree; these are not "
+            "read for this project (some may belong to another project): "
+            + ", ".join(f"{p} ({n} user entries)" for p, n in stray[:5]) + (" …" if len(stray) > 5 else ""), required=False)
     present = {k: _mask(os.environ[k]) for k in KEY_VARS if os.environ.get(k)}
     add("keys in environment", None, ", ".join(f"{k}={v}" for k, v in present.items()) or "none (a proxy or the CLI's own sign-in may still serve the calls)", required=False)
 

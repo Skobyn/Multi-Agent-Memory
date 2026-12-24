@@ -295,6 +295,41 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
             yield t
 
 
+# What Claude Code writes when the user stops a call: an error result that opens with this sentence, then a user row
+# with the marker (seen in 2.1.358 for a call stopped while running and for one refused before it ran).
+_INTERRUPT_MARKER = "[Request interrupted by user"
+_COMMAND_ROWS = ("<command-name>", "<command-message>", "<local-command-")
+_REJECTED_RESULT = "The user doesn't want to proceed with this tool use."
+
+
+def interrupted_calls(turns: list[Turn], prompt: str, limit: int = 3) -> list[Turn]:
+    """The tool calls the user stopped, when ``prompt`` is the first thing said since; else an empty list.
+    ``turns`` is the main chain up to the prompt, which may or may not have been written to the transcript yet."""
+    seq = [t for t in turns if t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT, KIND_TOOL_USE, KIND_TOOL_RESULT) and not t.is_meta]
+    if seq and seq[-1].kind == KIND_USER_TEXT and seq[-1].text.strip() == prompt.strip():
+        seq.pop()
+    interrupted = False
+    while seq and seq[-1].kind == KIND_USER_TEXT:   # a second marker or a slash command (/model) may stand between
+        text = seq[-1].text.strip()
+        if text.startswith(_INTERRUPT_MARKER):
+            interrupted = True
+        elif not text.startswith(_COMMAND_ROWS):
+            break
+        seq.pop()
+    if not interrupted:
+        return []
+    rejected: set[str] = set()
+    calls: list[Turn] = []
+    for t in reversed(seq):
+        if t.kind == KIND_USER_TEXT:
+            break   # the start of the interrupted turn
+        if t.kind == KIND_TOOL_RESULT and t.extra.get("is_error") and t.text.startswith(_REJECTED_RESULT):
+            rejected.add(t.tool_use_id)
+        elif t.kind == KIND_TOOL_USE and t.tool_use_id in rejected:
+            calls.append(t)
+    return calls[:limit][::-1]
+
+
 def read_turns(path: str | Path, after_uuid: str | None = None, **kw) -> tuple[list[Turn], ReadStats]:
     stats = ReadStats()
     turns = list(iter_turns(path, after_uuid=after_uuid, stats=stats, **kw))

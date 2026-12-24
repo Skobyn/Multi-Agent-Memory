@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .project import linked_project, project_root
+
 DEFAULTS: dict[str, dict[str, Any]] = {
     "decision_model": {
         "provider": "typesafe",  # typesafe | llm
@@ -90,6 +92,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 _ENV_PREFIX = "EPISTEMIC_"
+PROJECT_DIR_VAR = _ENV_PREFIX + "PROJECT_DIR"
 
 
 def project_slug(cwd: str | os.PathLike[str]) -> str:
@@ -114,6 +117,11 @@ def data_dir_for(cwd: str | os.PathLike[str]) -> Path:
     if override:
         return Path(override).expanduser()
     return claude_config_dir() / "projects" / project_slug(cwd) / "epistemic"
+
+
+def project_link(session_dir: Path, environ: dict[str, str]) -> Path:
+    """Records which project a worktree session belongs to; SessionStart writes it (see ``load_config``)."""
+    return _claude_config_dir(environ) / "projects" / project_slug(session_dir) / "epistemic-project"
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -174,6 +182,8 @@ class Config:
     # the merged file layers without environment overrides: what selfguard fingerprints, so parallel sessions with
     # different EPISTEMIC_* env do not report a change to each other on every call (review 2026-11-19)
     file_values: dict[str, Any] = field(default_factory=dict)
+    session_dir: Path | None = None   # where the session started, when that is a linked worktree of ``cwd``
+    call_dir: Path | None = None      # where this hook's tool call runs; ``cd`` and worktree subagents move it
 
     # ---- paths (DESIGN.md §2) ----
     @property
@@ -224,11 +234,20 @@ def plugin_root(environ: dict[str, str] | None = None) -> Path:
 
 def load_config(cwd: str | os.PathLike[str] | None = None,
                 environ: dict[str, str] | None = None) -> Config:
+    """Config for one project. ``cwd`` is the project root, by default the session's (``CLAUDE_PROJECT_DIR``, or
+    ``EPISTEMIC_PROJECT_DIR``, which SessionStart exports for the CLI in Bash calls), else the current directory. A
+    linked git worktree resolves to its main checkout: one repository, one ledger."""
     env = dict(os.environ if environ is None else environ)
-    cwd_path = Path(cwd or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    session_dir = Path(cwd or env.get("CLAUDE_PROJECT_DIR") or env.get(PROJECT_DIR_VAR) or os.getcwd()).resolve()
+    cwd_path = Path(project_root(session_dir))
+    link = project_link(session_dir, env)
+    if cwd_path == session_dir and link.is_file():   # the session's worktree was removed while it ran
+        project = os.fsdecode(link.read_bytes())
+        cwd_path = Path(project) if linked_project(session_dir, project) else cwd_path
     data_dir = data_dir_for(cwd_path) if environ is None else (
         Path(env[_ENV_PREFIX + "DATA_DIR"]).expanduser() if _ENV_PREFIX + "DATA_DIR" in env
         else claude_config_dir() / "projects" / project_slug(cwd_path) / "epistemic")
+    data_dir = cwd_path / data_dir   # a relative EPISTEMIC_DATA_DIR must not follow the shell either
     values = copy.deepcopy(DEFAULTS)
     values = _deep_merge(values, _load_json_file(plugin_root(env) / "config.json"))
     values = _deep_merge(values, _load_json_file(_claude_config_dir(env) / "epistemic.json"))
@@ -236,4 +255,5 @@ def load_config(cwd: str | os.PathLike[str] | None = None,
     values = _deep_merge(values, _load_json_file(data_dir / "config.json"))
     file_values = copy.deepcopy(values)
     values = _deep_merge(values, _env_overrides(env))
-    return Config(values=values, cwd=cwd_path, data_dir=data_dir, file_values=file_values)
+    return Config(values=values, cwd=cwd_path, data_dir=data_dir, file_values=file_values,
+                  session_dir=session_dir, call_dir=session_dir)

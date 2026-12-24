@@ -34,7 +34,10 @@ destroy the conversation; the ledger is what survives. Extract ONLY durable, exp
 
 Persistence test: include an item only if it would still apply if the user asked an unrelated question several
 turns later. Skip transient task details, intentions that were not decided, and anything already in the
-existing ledger (listed below). If new content explicitly reverses or replaces an existing entry, emit a
+existing ledger (listed below). A correction of the current step alone ("not that file, edit the other one",
+"don't run that now") is transient: record it only if the user says it always holds or gives a lasting reason.
+When a correction does hold from now on, "that file" or "that command" is the tool call just before it: name the
+path or command itself in the statement, scope and falsifiers. If new content explicitly reverses or replaces an existing entry, emit a
 "supersedes" record instead of a new entry (and a new entry only if a replacement decision was stated).
 
 For each entry give:
@@ -112,7 +115,7 @@ def _body(text: str) -> str:
 
 def _tool_brief(t: Turn) -> str:
     ti = t.tool_input or {}
-    return one_line(ti.get("file_path") or ti.get("command") or ti.get("pattern") or "")[:300]
+    return one_line(ti.get("file_path") or ti.get("notebook_path") or ti.get("command") or ti.get("pattern") or "")[:300]
 
 
 def format_turn(t: Turn) -> str | None:
@@ -301,12 +304,15 @@ class Extractor:
         return result
 
     def run_incremental(self, prompt_text: str, prev_assistant_text: str, session_id: str,
-                        earlier_prompts: list[str] | None = None) -> ExtractionResult:
-        """``earlier_prompts``: this session's user prompts that an earlier run skipped (debounced or busy)."""
+                        earlier_prompts: list[str] | None = None, stopped_calls: list[Turn] | None = None) -> ExtractionResult:
+        """``earlier_prompts``: this session's user prompts that an earlier run skipped (debounced or busy).
+        ``stopped_calls``: the tool calls the user interrupted before this prompt. "Never touch that file" names
+        nothing without them."""
         turns: list[Turn] = [Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=p[-12000:], is_injected=looks_injected(p))
                              for p in earlier_prompts or [] if p.strip()]
         if prev_assistant_text.strip():
             turns.append(Turn(uuid="", kind=KIND_ASSISTANT_TEXT, role="assistant", text=prev_assistant_text[-6000:]))
+        turns.extend(stopped_calls or [])
         turns.append(Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=prompt_text[-12000:],
                           is_injected=looks_injected(prompt_text)))
         return self.run(turns, session_id, mode="incremental")
@@ -418,7 +424,11 @@ class Extractor:
             )
             if etype == "premise" and source != "user" and self.store.config.get("drift", "enabled", False):
                 from .drift import fingerprint
-                entry.scope_fingerprint = fingerprint(self.store.config.cwd, scope.paths)
+                cfg = self.store.config
+                marks = fingerprint(cfg.cwd, scope.paths)
+                if cfg.session_dir not in (None, cfg.cwd):   # a worktree session: the file may exist on its branch only
+                    marks = {p: h for p, h in marks.items() if h != "missing"}
+                entry.scope_fingerprint = marks
             try:
                 self.store.add_entry(entry, embedding)
             except ValueError as e:

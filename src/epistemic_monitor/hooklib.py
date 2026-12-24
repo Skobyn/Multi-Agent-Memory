@@ -9,6 +9,7 @@ import signal
 import sys
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Callable
 
 from .config import Config, load_config
@@ -118,7 +119,10 @@ def run(event: str, handler: Handler, payload: dict[str, Any] | None = None, std
     output: dict[str, Any] | None = None
     error: str | None = None
     try:
-        cfg = load_config(payload.get("cwd"))
+        # the session's project, not payload["cwd"]: that one follows `cd` and worktree subagents (2026-12-24)
+        cfg = load_config(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd"))
+        if payload.get("cwd"):
+            cfg.call_dir = Path(str(payload["cwd"]))
         store = LedgerStore(cfg)
         _CURRENT.update(store=store, event=event, session_id=payload.get("session_id", ""),
                         tool_use_id=payload.get("tool_use_id"), t0=t0)

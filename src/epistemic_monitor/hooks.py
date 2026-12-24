@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -21,16 +22,17 @@ from typing import Any
 
 from . import authority, background, hooklib, selfguard
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
-from .config import Config
+from .config import PROJECT_DIR_VAR, Config, project_link
 from .decision_model import make_decision_model
 from .embeddings import make_embedder
 from .extractor import Extractor
 from .calibration import load_calibration
-from .gate import EXTRACTION_INFLIGHT, GatePipeline
+from .gate import EXTRACTION_INFLIGHT, GatePipeline, tree_key, working_tree
 from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
+from .project import command_dir, glob_path
 from .store import LedgerStore
-from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
+from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, interrupted_calls, looks_injected, own_words, read_turns,
                          rows_to_turns)
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
@@ -249,7 +251,7 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
     return None
 
 
-def write_status(cfg: Config, session_id: str = "") -> dict[str, Any]:
+def write_status(cfg: Config, session_id: str = "", transcript_path: str = "") -> dict[str, Any]:
     """status.json in the data directory: the resolved component roster for the panel and `doctor`.
     No network calls; provider names are resolved the way the factories resolve them."""
     from . import __version__
@@ -265,7 +267,7 @@ def write_status(cfg: Config, session_id: str = "") -> dict[str, Any]:
     emb = cfg.section("embeddings")
     comps["embeddings"] = {"provider": emb.get("provider", "openrouter"), "model": emb.get("model", "")}
     status = {"version": __version__, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "session_id": session_id,
-              "components": comps, "gate": {"enforce": bool(cfg.get("gate", "enforce", True)),
+              "transcript_path": transcript_path, "components": comps, "gate": {"enforce": bool(cfg.get("gate", "enforce", True)),
                                             "deny_budget": int(cfg.get("gate", "deny_budget", 5))}}
     try:
         cfg.ensure_dirs()
@@ -344,6 +346,51 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
 
 
 # ---------------------------------------------------------------- session lifecycle
+def export_project_dir(cfg: Config) -> None:
+    """Bash calls get no ``CLAUDE_PROJECT_DIR``, so ``em-hook ledger`` run after a ``cd`` would open another ledger.
+    Claude Code sources this file before each Bash command."""
+    env_file = os.environ.get("CLAUDE_ENV_FILE")
+    if not env_file:
+        return
+    line = os.fsencode(f"export {PROJECT_DIR_VAR}={shlex.quote(str(cfg.cwd))}\n")
+    try:
+        path = Path(env_file)
+        old = path.read_bytes() if path.exists() else b""
+        if line in old:
+            return   # SessionStart also runs after a compaction and on resume
+        with open(path, "ab") as fh:
+            fh.write((b"\n" if old and not old.endswith(b"\n") else b"") + line)
+    except (OSError, ValueError):
+        pass
+
+
+def link_worktree_session(cfg: Config) -> None:
+    """Remember the project of a session started in a worktree, so removing the worktree does not lose the ledger."""
+    if cfg.session_dir in (None, cfg.cwd):
+        return
+    link = project_link(cfg.session_dir, dict(os.environ))
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_bytes(os.fsencode(str(cfg.cwd)))
+    except (OSError, ValueError):
+        pass
+
+
+def _stray_notice(cfg: Config, store: LedgerStore) -> str | None:
+    """Told once per project: earlier versions filed rules under whatever directory the agent was in."""
+    if store.get_state(selfguard.PROJECT_STATE, "stray_notice"):
+        return None
+    from .doctor import stray_ledgers
+    stray = stray_ledgers(cfg, certain=True)
+    if not stray:
+        return None
+    store.set_state(selfguard.PROJECT_STATE, "stray_notice", True)
+    return (f"Epistemic monitor: {sum(n for _, n in stray)} rules or decisions of yours sit in ledgers filed under a "
+            "subdirectory or worktree of this project and are not applied here: "
+            + ", ".join(p for p, _ in stray[:3]) + (" …" if len(stray) > 3 else "")
+            + ". Re-add the ones you still want with /ledger add ... --user.")
+
+
 def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     source = str(payload.get("source", "startup"))
     active = store.active_entries()
@@ -351,7 +398,9 @@ def _session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> 
     pid = background.spawn(cfg, ["extract-pending"]) if pending else None
     store.log_intervention({"kind": "session_start", "source": source, "active_entries": len(active),
                             "pending_captures": len(pending), "background_pid": pid, "session_id": _session(payload)})
-    write_status(cfg, _session(payload))
+    write_status(cfg, _session(payload), str(payload.get("transcript_path") or ""))
+    export_project_dir(cfg)
+    link_worktree_session(cfg)
     if source == "compact" and cfg.pinned_path.exists():
         return hooklib.additional_context("session_start", cfg.pinned_path.read_text(encoding="utf-8"))
     if not active:
@@ -416,7 +465,9 @@ def pre_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
         record["note"] = "transcript_path missing"
     store.set_state(sid, "post_compaction_batches", int(cfg.get("audit", "behavior_watch_batches", 3)))
     store.log_intervention(record)
-    return None  # PreCompact cannot inject context; never block compaction.
+    # Never print here: stdout becomes instructions to the compactor, and one injected ledger line was enough to
+    # shrink the summary to two sentences (docs/RESEARCH-2026-12-24.md, idea B). Never block compaction either.
+    return None
 
 
 def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
@@ -468,6 +519,17 @@ def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[str]) -> N
         store.append_state(sid, PENDING_PROMPTS, p[-12000:], int(cfg.get("extraction", "pending_prompts_max", 8)))
 
 
+def _stopped_calls(cfg: Config, payload: dict[str, Any], prompt: str) -> list:
+    """The calls the user stopped before this prompt, with files named as rules name them: an absolute path, or one in
+    a worktree, would become a rule for that one checkout."""
+    calls = interrupted_calls(_tail_turns(payload.get("transcript_path")), prompt)
+    for t in calls:
+        for key in ("file_path", "notebook_path"):
+            if t.tool_input.get(key):
+                t.tool_input = {**t.tool_input, key: str(glob_path(str(t.tool_input[key]), cfg.cwd, cfg.call_dir or cfg.cwd))}
+    return calls
+
+
 def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     prompt = str(payload.get("prompt") or "")
@@ -477,7 +539,11 @@ def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore)
     if cfg.get("extraction", "incremental", True) and len(prompt.strip()) >= 12:
         last = float(store.get_state(sid, "last_extraction_ts", 0) or 0)
         min_gap = float(cfg.get("extraction", "min_interval_s", 20))
-        if time.time() - last < min_gap:
+        # a prompt that corrects a call the user just stopped is read now, with that call: the queue keeps only text
+        stopped = [] if looks_injected(prompt) else _stopped_calls(cfg, payload, prompt)
+        if stopped:
+            record["stopped_calls"] = len(stopped)
+        if time.time() - last < min_gap and not stopped:
             record["extraction"] = {"skipped": "debounced", "seconds_since_last": round(time.time() - last, 1)}
         else:
             from .throttle import slot
@@ -502,7 +568,7 @@ def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore)
                         store.set_state(sid, EXTRACTION_INFLIGHT, started)
                         res = None
                         try:
-                            res = ex.run_incremental(prompt, prev, sid, earlier)
+                            res = ex.run_incremental(prompt, prev, sid, earlier, stopped)
                             record["extraction"] = res.to_dict()
                         finally:
                             store.clear_state_if(sid, EXTRACTION_INFLIGHT, started)   # a later run's marker stays
@@ -556,7 +622,12 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
                     # not score it against the ledger (an extracted agent rule must not veto the user's own /ledger
                     # confirm). Anything chained to it (`&& rm x`) is not covered by the grant and goes through the gate.
                     return None
-    history = list(store.get_state(sid, "tool_history", []) or [])
+    if tool == "Bash" and isinstance(payload.get("tool_input"), dict):
+        # `cd ../wt && pytest` works in the worktree, and `cd api && echo > a.py` writes api/a.py
+        cfg.call_dir = Path(command_dir(str(payload["tool_input"].get("command") or ""), cfg.call_dir or cfg.cwd))
+    # one history per working tree: a worktree subagent shares this session id but not this checkout
+    history_key = tree_key("tool_history", working_tree(cfg))
+    history = list(store.get_state(sid, history_key, []) or [])
     entries = store.active_entries()
     dm = _dm_for(cfg, store) if entries else None
     llm = _advisor_for(cfg, store) if entries else None
@@ -569,7 +640,7 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
     ch = result.change
     history.append({"tool": tool, "path": ch.path, "command": ch.command[:300], "fingerprint": ch.fingerprint(),
                     "mutating": ch.is_mutating, "decision": result.decision})
-    store.set_state(sid, "tool_history", history[-int(cfg.get("gate", "history_max", 60)):])
+    store.set_state(sid, history_key, history[-int(cfg.get("gate", "history_max", 60)):])
     if result.advisor and result.advisor.get("next_step"):
         store.set_state(sid, "last_advice", result.advisor["next_step"])
     output: dict[str, Any] | None = None
@@ -779,6 +850,7 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
 
 def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     notice, state = _config_notice(cfg, store, _session(payload))
+    notice = "\n".join(n for n in (notice, _stray_notice(cfg, store)) if n) or None
     out = _with_notes("session_start", _session_start(payload, cfg, store), None, notice)
     selfguard.commit(store, state)
     return out
