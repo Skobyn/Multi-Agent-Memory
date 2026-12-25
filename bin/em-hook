@@ -16,4 +16,13 @@ sys.path.insert(0, os.path.join(_ROOT, "src"))
 from epistemic_monitor.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    if sys.argv[1:2] == ["hook"]:
+        # The answer is printed and the store is closed: do not wait for a model call the gate gave up on, because a
+        # hook still alive at its timeout is killed and its decision may be lost.
+        from epistemic_monitor.llm import kill_children
+        kill_children()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(rc or 0)
+    sys.exit(rc)

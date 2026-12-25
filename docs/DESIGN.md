@@ -300,6 +300,16 @@ sessions; store both in `calibration.json` with sample sizes and dates; refit wh
 labels accumulate. If the decision model is unavailable, Tier 2 is skipped and Tier 3 runs on
 Tier 0/1 flags only.
 
+**Slow or missing models** (`judge.py`, 2026-12-25). All tiers together get 18 s, because Claude Code kills
+the hook at 25 s and a killed hook allows the call, a Tier 0 deny included. An advisor or embedding call that
+runs past its share is abandoned and treated as failed. When the decision model gives no answer, the call is
+decided on what is left, as before, and the user-authority candidates that no model judged, or whose advisor
+review failed, are recorded as `unjudged` (entry id → component and cause) on the gate record. The user, not the agent, gets a `systemMessage` once per session
+and cause; any cause but a bad key, no credit or no route is reported only when two calls in a row hit one. `ledger coverage`, `status` and
+`doctor` count these calls instead of reporting them as passed. The Stop and subagent checks report the same way.
+Coverage reads the main transcript, so a subagent's unjudged calls appear only in `interventions.jsonl`. The 18 s limit covers
+`PreToolUse` only.
+
 ### 8.2 Decision-model adapter
 
 `DecisionModel` interface: `noul(instructions, state, criteria?) -> (p_true: float, latency_ms)`,
@@ -636,7 +646,7 @@ environment of the Claude Code process: `TYPESAFE_API_KEY`, `ANTHROPIC_API_KEY`,
     "timeout_ms": 1500,
     "max_rps": 20,                     // client token bucket; org limit is 80 req/s
     "max_question_tokens": 32000,      // stay under the per-question default; no long-context header
-    "fallback": "llm"                  // llm | skip  (what Tier 2 does when the provider is unavailable)
+    "fallback": "llm"                  // reserved: not implemented; see "Slow or missing models" in §8.1
   },
   "extractor": {"provider": "auto", "model": "claude-haiku-5-5", "timeout_ms": 30000},   // auto = anthropic if ANTHROPIC_API_KEY else openrouter; claude-cli = through `claude -p`
   "extraction": {"max_concurrent": 2, "min_interval_s": 20},                             // machine-wide slots and per-session debounce (§11 item 11)

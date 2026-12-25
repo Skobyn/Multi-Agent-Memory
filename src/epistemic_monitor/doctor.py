@@ -80,9 +80,10 @@ def run_checks(cfg: Config) -> list[dict[str, Any]]:
         if cov is None:
             add("gate coverage", None, "no transcript for this project yet", required=False)
         else:
-            add("gate coverage", cov["missing"] == 0,
+            add("gate coverage", cov["missing"] == 0 and not cov.get("unjudged"),
                 f"{cov['missing']} of {cov['gated_tool_calls']} gated calls in the latest session had no gate record"
-                + (f" (first {cov['first_missed']['tool_use_id']}; run `ledger coverage`)" if cov["missing"] else ""),
+                + (f" (first {cov['first_missed']['tool_use_id']}; run `ledger coverage`)" if cov["missing"] else "")
+                + (f"; {cov['unjudged']} ran with a user rule unchecked ({', '.join(cov['unjudged_causes'])})" if cov.get("unjudged") else ""),
                 required=False)
     except Exception as e:  # noqa: BLE001
         add("gate coverage", None, f"unavailable: {type(e).__name__}", required=False)

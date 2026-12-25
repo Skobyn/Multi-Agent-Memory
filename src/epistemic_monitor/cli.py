@@ -31,13 +31,17 @@ def _coverage_line(cov: dict | None) -> str:
         return "no transcript found for this project"
     if not cov.get("plugin_active"):
         return "plugin not seen in the latest session (not installed or not enabled then); nothing to compare"
+    unjudged = (f"{cov['unjudged']} of {cov['gated_tool_calls']} gated tool calls in the latest session ran without every "
+                f"matching user rule being checked ({'; '.join(cov['unjudged_causes'])})") if cov.get("unjudged") else ""
+    if not cov["missing"] and unjudged:
+        return "UNCHECKED: " + unjudged
     if not cov["missing"]:
         return f"ok: all {cov['gated_tool_calls']} gated tool calls in the latest session passed the gate"
     f = cov["first_missed"]
     return (f"GAP: {cov['missing']} of {cov['gated_tool_calls']} gated tool calls ran with no gate record"
             f" ({cov['missing_after_compaction']} after a compaction, {cov['killed']} killed at the hook timeout,"
             f" {cov['crashed']} crashed); first {f['tool']} {f['tool_use_id']} at {f['ts']}"
-            + (" after a compaction" if f["after_compaction"] else ""))
+            + (" after a compaction" if f["after_compaction"] else "") + ("; also " + unjudged if unjudged else ""))
 
 
 def _status_dict(cfg, store, coverage: bool = True) -> dict:

@@ -72,6 +72,9 @@ class DecisionModelError(RuntimeError):
     pass
 
 
+MAX_RETRY_WAIT_S = 2.0
+
+
 class TypeSafeDecisionModel:
     def __init__(self, model: str = "jev-latest", base_url: str = "https://api.typesafe.ai",
                  timeout_ms: int = 1500, max_rps: float = 20, api_key: str | None = None,
@@ -100,7 +103,10 @@ class TypeSafeDecisionModel:
             except urllib.error.HTTPError as e:
                 if e.code in (429, 529) and attempt < self.max_retries:
                     ra = e.headers.get("retry-after") if e.headers else None
-                    time.sleep(float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay)
+                    wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
+                    if wait > MAX_RETRY_WAIT_S:   # longer than a hook can afford to wait
+                        raise DecisionModelError(f"HTTP {e.code}: retry after {wait:.0f}s") from e
+                    time.sleep(wait)
                     attempt, delay = attempt + 1, delay * 2
                     continue
                 detail = e.read().decode(errors="replace")[:300] if hasattr(e, "read") else ""

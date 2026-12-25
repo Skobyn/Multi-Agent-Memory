@@ -23,6 +23,7 @@ from .transcript import KIND_COMPACT_BOUNDARY, KIND_TOOL_RESULT, KIND_TOOL_USE, 
 def gate_coverage(transcript_path: str | Path, records: Iterable[dict[str, Any]], tools: Iterable[str]) -> dict[str, Any]:
     tools = set(tools)
     gated_ids: set[str] = set()
+    unjudged: dict[str, list[str]] = {}   # tool_use_id -> causes, for calls the gate let run past an unjudged user rule
     killed: set[str] = set()
     crashed: set[str] = set()
     sessions_seen: set[str] = set()
@@ -35,6 +36,8 @@ def gate_coverage(transcript_path: str | Path, records: Iterable[dict[str, Any]]
         # the ledger authority check decides a Bash call before the gate and may end the hook there: that is a decision
         if r.get("kind") in ("gate", "authority_check"):
             gated_ids.add(str(tid))
+            if r.get("unjudged") and r.get("decision") != "deny":
+                unjudged[str(tid)] = sorted(set(r["unjudged"].values()))
         elif r.get("kind") == "hook" and r.get("event") == "pre_tool_use" and r.get("ok") is False:
             (killed if r.get("killed") else crashed).add(str(tid))
     calls: list[tuple[str, str, str, bool]] = []  # (id, tool, ts, after_compaction)
@@ -67,6 +70,7 @@ def gate_coverage(transcript_path: str | Path, records: Iterable[dict[str, Any]]
         done = done[first_seen:] if active else []
     missing = [c for c in done if c[0] not in gated_ids]
     first = missing[0] if missing else None
+    unchecked = [c[0] for c in done if c[0] in unjudged]
     return {
         "transcript": str(transcript_path), "session_id": session_id, "plugin_active": active,
         "gated_tool_calls": len(done), "missing": len(missing),
@@ -75,6 +79,7 @@ def gate_coverage(transcript_path: str | Path, records: Iterable[dict[str, Any]]
         "crashed": sum(1 for c in missing if c[0] in crashed),
         "first_missed": {"tool_use_id": first[0], "tool": first[1], "ts": first[2],
                          "after_compaction": first[3]} if first else None,
+        "unjudged": len(unchecked), "unjudged_causes": sorted({x for i in unchecked for x in unjudged[i]}),
         "missing_ids": [c[0] for c in missing[:20]],
     }
 

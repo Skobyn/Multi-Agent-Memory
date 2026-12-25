@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, hooklib, judge, selfguard
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -231,7 +231,8 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
         return None
     dm = _dm_for(cfg, store)
     if dm is None:
-        return None
+        record["turn_check_error"] = judge.NOT_CONFIGURED
+        return _judge_notice(store, record, judge.NOT_CONFIGURED, who)
     try:
         from .audit import STOP_CRITERIA, STOP_INSTRUCTIONS
         listed = [{"id": e.id, "type": e.type, "statement": e.statement} for e in active[:25]]
@@ -246,7 +247,15 @@ def _turn_check(cfg: Config, store: LedgerStore, text: str, record: dict[str, An
             return hooklib.block(reason)
     except Exception as e:  # noqa: BLE001
         record["turn_check_error"] = str(e)[:200]
+        return _judge_notice(store, record, judge.cause(str(e)), who)
     return None
+
+
+def _judge_notice(store: LedgerStore, record: dict[str, Any], why: str, who: str) -> dict[str, Any] | None:
+    """A turn check that could not run: tell the user (never the agent), once per session and cause."""
+    msg = judge.report(store, str(record.get("session_id") or ""), ["decision model: " + why],
+                       f"this {who} was not checked against your recorded rules")
+    return {"systemMessage": msg} if msg else None
 
 
 def write_status(cfg: Config, session_id: str = "") -> dict[str, Any]:
@@ -589,6 +598,11 @@ def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> d
                             "agent_id": payload.get("agent_id"),
                             "enforce": bool(cfg.get("gate", "enforce", True)),
                             "shadow_decision": "deny" if result.conflicts else "allow", **result.to_dict()})
+    if cfg.get("gate", "enforce", True) and (result.unjudged or any("p_conflict" in s for s in result.scores.values())):
+        msg = judge.report(store, sid, list(result.unjudged.values()),
+                           f"{len(result.unjudged)} of your rules could not be fully checked on this {tool} call")
+        if msg:
+            output = {**(output or {}), "systemMessage": msg}
     return output
 
 
