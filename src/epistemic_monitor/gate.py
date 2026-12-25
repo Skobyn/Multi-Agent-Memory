@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import judge
 from .bash_classifier import WRITES_SOURCE, Classification, classify
 from .schema import Entry
 
@@ -105,6 +106,7 @@ class GateResult:
     flagged: list[str] = field(default_factory=list)
     advisor: dict[str, Any] | None = None
     conflicts: list[str] = field(default_factory=list)
+    unjudged: dict[str, str] = field(default_factory=dict)   # user rules no model judged on this call -> cause
     latency_ms: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -122,6 +124,7 @@ class GateResult:
             "decision": self.decision, "reason": self.reason[:2000], "structural": self.structural,
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
             "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
+            "unjudged": self.unjudged,
             "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
         }
 
@@ -350,13 +353,14 @@ class GatePipeline:
         # Embedding retrieval costs a network round trip; use it only when scope + keywords found little.
         if self.embedder is not None and text.strip() and len(ordered) < 2:
             try:
-                vec = self.embedder.embed([text[:4000]])[0]
+                vec = judge.bounded(lambda: self.embedder.embed([text[:4000]]),
+                                    judge.time_left(getattr(self, "_t0", time.monotonic())) - judge.ADVISOR_RESERVE_S)[0]
                 if vec:
                     for e, score in self.store.search_vector(vec, top_k=int(self.g.get("candidates_max", 6))):
                         if score >= 0.25 and e.id in by_id and e.id not in exclude and e.id not in ordered:
                             ordered.append(e.id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as ex:  # noqa: BLE001
+                self._embed_error = judge.cause(str(ex))
         # global-scope entries (no paths) in scope by tool are candidates too, lowest priority, binding ones first
         # (not by id: the id prefix would put every agent premise P- ahead of a user process step R-)
         for e in authority_order(entries):
@@ -447,8 +451,14 @@ class GatePipeline:
         }
         t0 = time.monotonic()
         try:
-            data, comp = self.llm.complete_json(ADVISOR_SYSTEM, json.dumps(payload, ensure_ascii=False), max_tokens=1000)
+            # Bounded: the client's own timeout and retry add up to more than the 25 s the hook may run, and a killed
+            # hook allows the call even when Tier 0 had already decided to deny it.
+            data, comp = judge.bounded(
+                lambda: self.llm.complete_json(ADVISOR_SYSTEM, json.dumps(payload, ensure_ascii=False), max_tokens=1000),
+                judge.time_left(getattr(self, "_t0", t0), float(self.g.get("tier3_time_budget_s", 20))))
         except Exception as ex:  # noqa: BLE001
+            if isinstance(ex, TimeoutError):
+                judge.stop_advisor(self.llm)
             return {"error": str(ex)[:200], "ms": int((time.monotonic() - t0) * 1000)}
         verdict = str(data.get("verdict", "")).strip().strip(".\"'`").strip().lower()
         unparsed = verdict not in ("consistent", "conflict", "supersede_proposed")
@@ -476,7 +486,10 @@ class GatePipeline:
 
         # Tier 1
         t1 = time.monotonic()
+        self._embed_error = ""
         candidates = self.retrieve(entries, res.change, exclude=tripped | set(res.cleared))
+        if self._embed_error:
+            res.notes.append(f"embedding search failed ({self._embed_error}); scope and keywords only")
         res.candidates = [e.id for e in candidates]
         kept = [e.id for e in candidates if is_reservable(e)]
         if kept:
@@ -547,6 +560,17 @@ class GatePipeline:
                     conflicts.add(eid)
                 else:
                     res.notes.append(f"{eid}: flagged at p={p} but uncalibrated and below {min_p}; advisory only")
+        if not judge.read_only(res.change.command):
+            settled = set(conflicts)
+            adv, failed = res.advisor or {}, {}
+            if mode == "flagged" and adv and ("error" in adv or adv.get("unparsed")):
+                failed = {e.id: judge.cause(adv.get("error", "")) for e in to_advise}
+            # a "conflict" that names no known entry settles nothing
+            if adv.get("verdict") and not adv.get("unparsed") and (adv["verdict"] == "consistent" or adv["entry_ids"]):
+                # an advisor cannot clear a user rule on a destructive command (process rules aside), scored or not
+                hard = bool(_DESTRUCTIVE.search(res.change.command or ""))
+                settled |= {e.id for e in to_advise if not hard or e.type == "process"}
+            res.unjudged = judge.unjudged(candidates, res.scores, settled, self.dm is not None, failed)
         return self._decide(res, by_id, conflicts, session_id, history)
 
     def _held_user_flags(self, res: GateResult, by_id: dict[str, Entry], calibrated: bool, min_p: float) -> list[str]:

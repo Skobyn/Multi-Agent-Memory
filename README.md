@@ -208,6 +208,10 @@ produce a citation. Each session gets at most 5 denies, at most 5 consecutive de
 and the advisor is called at most once per 5 tool calls per entry. The deny message always cites the
 entry and offers the two ways forward: revise the change, or `SUPERSEDE <id>: <reason>`.
 
+If the decision model or the advisor cannot be reached (an expired key, no credit, no network), rules with an exact pattern or path
+work as usual, but rules that need judgment may not be checked. You are told once per session, and `/ledger coverage` counts the
+main session's calls that ran that way.
+
 Calibrate thresholds from your own sessions:
 
 ```bash

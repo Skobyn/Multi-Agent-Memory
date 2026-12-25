@@ -26,7 +26,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "timeout_ms": 1500,
         "max_rps": 20,
         "max_question_tokens": 32000,
-        "fallback": "llm",  # llm | skip
+        "fallback": "llm",  # reserved: nothing reads it. With no judge, user rules are reported as unjudged
         "base_url": "https://api.typesafe.ai",
     },
     # provider: anthropic | openrouter | auto (Anthropic when ANTHROPIC_API_KEY is set, else OpenRouter)
@@ -57,7 +57,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "authority_reserved_max": 3,          # of those, slots kept for user constraint/process/commitment entries
         "max_diff_chars": 120000,             # ≈32K tokens, the decision model's per-question default
         "tier2_time_budget_s": 1.5,
-        "tier3_time_budget_s": 20,
+        "tier3_time_budget_s": 20,            # advisor cap; also bounded by the 18 s the whole gate may take
         "resample_band": 0.1,
         "resample_n": 2,
         "cycle_window": 10,
