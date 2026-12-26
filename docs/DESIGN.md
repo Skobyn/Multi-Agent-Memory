@@ -876,3 +876,11 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-26): sibling rules, reversals and agent entries
+
+From `docs/RESEARCH-2026-12-26.md` (2612.31810, 2612.40302). A near-duplicate match (text, embedding, `ledger dedupe`)
+no longer drops a user-stated rule that puts a word of the user's own quote in place of a word of the matched entry
+(`schema.swaps_own_word`: infra/staging beside infra/prod). Tombstone matching is unchanged. On a reversal the extractor
+also supersedes agent entries that forbid the new choice. Superseding an agent entry, by anyone, no longer changes the
+status of user-authority entries that share its scope or depend on it.

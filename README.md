@@ -196,15 +196,17 @@ subagent checks only ever block on user-made entries.
 **Revoked stays revoked.** Once you supersede or retire an entry, the agent restating it (for example because
 a compaction summary kept the old decision) does not bring it back; the attempt is logged as
 `resurrection_blocked`. Say it again yourself to re-make it. Opposite statements ("Use X" / "Never use X")
-are never merged as duplicates. `/ledger feedback` also lists advisory entries you appear to have restated,
+are never merged as duplicates, and neither are two rules of yours that differ in a value you named
+(`infra/prod` and `infra/staging`). When you reverse a decision, agent-made entries that forbid your new choice are
+retired with it. `/ledger feedback` also lists advisory entries you appear to have restated,
 as candidates for `/ledger confirm <id>`.
 
 ## Enforcement
 
 The gate is on by default and budgeted. A tool call is denied only when it is **hard**: it trips a
 deterministic falsifier, or a user-backed entry is judged in conflict by the decision model and
-confirmed by the advisor (or, without calibration, scored at 0.9 or above). Agent-made entries only
-produce a citation. Each session gets at most 5 denies, at most 5 consecutive denies on one entry,
+confirmed by the advisor (or, without calibration, scored at 0.9 or above). Agent-made entries
+only produce a citation unless their own deterministic falsifier trips. Each session gets at most 5 denies, at most 5 consecutive denies on one entry,
 and the advisor is called at most once per 5 tool calls per entry. The deny message always cites the
 entry and offers the two ways forward: revise the change, or `SUPERSEDE <id>: <reason>`.
 
