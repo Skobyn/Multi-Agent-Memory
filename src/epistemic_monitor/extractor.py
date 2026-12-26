@@ -18,7 +18,7 @@ from typing import Any
 
 from .anchors import extract_anchors
 from .llm import LLMClient, LLMError
-from .schema import ENTRY_TYPES, FALSIFIER_KINDS, Entry, Provenance, Scope, has_negation, now_iso
+from .schema import ENTRY_TYPES, FALSIFIER_KINDS, Entry, Provenance, Scope, has_negation, now_iso, swaps_own_word
 from .store import LedgerStore
 from .transcript import (KIND_ASSISTANT_TEXT, KIND_TOOL_USE, KIND_USER_TEXT, Turn, looks_injected, split_own_words,
                          split_third_party)
@@ -57,6 +57,9 @@ For each entry give:
   (use command_requires_prior for process entries like "run the tests before committing")
 - "depends_on": ids of existing ledger entries this one presupposes, or [].
 - "confidence": 0..1 that this is a real, durable item.
+
+When the user reverses a decision, also check every agent entry in the existing ledger: if it forbids the user's new
+choice, emit a "supersedes" record for it too, quoting the same user words. Leave agent entries that are still compatible.
 
 Reply with ONLY a JSON object:
 {"entries":[{"type":"decision","statement":"...","rationale":"...","source":"user","evidence":"...","turn_uuid":"...",
@@ -199,6 +202,19 @@ def evidence_supported(evidence: str, user_texts: list[str], threshold: float = 
     return None if score is None else score >= threshold
 
 
+def _own_quote(quote: str, own_words: str) -> str:
+    """The words of a claimed user quote that the user typed as their own, or "" when the quote as a whole is not
+    theirs (it repeats quoted or agent text, and shares only a word or two with what they typed)."""
+    score = evidence_overlap(quote, [own_words])
+    if score is not None and score < EVIDENCE_THRESHOLD:
+        return ""
+    typed = set(_tokens(own_words.replace("_", " ")))
+    words = _tokens(quote.replace("_", " "))
+    if score is None and not all(w in typed for w in words):
+        return ""
+    return " ".join(w for w in words if w in typed)
+
+
 def is_broad_falsifier(f: dict[str, Any]) -> bool:
     """A falsifier that would trip on almost any tool call (``**``, ``.*``, ``.``): too wide for an entry the user
     never stated, since a trip makes the gate's verdict hard."""
@@ -322,6 +338,10 @@ class Extractor:
         normalized_active = {_normalize(e.statement): e for e in active}
         candidates = data.get("entries") if isinstance(data, dict) else None
         new_statements: list[str] = []
+        new_quotes: dict[str, str] = {}  # statement -> its quote, for the entries this reply added
+        # quoted or fenced material is not the user's own words and cannot set a rule apart from an existing one; a
+        # path in single backticks is
+        own_words = "\n".join(split_own_words(re.sub(r"(?<!`)`(?!`)", "", t))[0] for t in user_texts or [])
         for c in candidates or []:
             if not isinstance(c, dict):
                 result.rejected += 1
@@ -348,11 +368,12 @@ class Extractor:
                         "evidence_supported": evidence_supported(str(c.get("evidence", "")), user_texts or [])})
                 result.skipped_duplicates += 1
                 continue
-            if norm in new_statements or self._text_near_duplicate(statement, new_statements):
+            quote = _own_quote(str(c.get("evidence", "")), own_words) if claims_user else ""
+            if norm in new_statements or self._text_near_duplicate(statement, new_quotes, quote):
                 result.skipped_duplicates += 1
                 continue
             embedding = self._embed(statement)
-            if embedding and self._near_duplicate(embedding, statement):
+            if embedding and self._near_duplicate(embedding, statement, quote):
                 result.skipped_duplicates += 1
                 continue
             # another extraction may have added the same statement since this run began (parallel sessions)
@@ -437,6 +458,7 @@ class Extractor:
                                              "demoted": demoted})
             result.added.append(entry)
             new_statements.append(norm)
+            new_quotes[statement] = evidence
             known_ids.add(entry.id)
         for s in (data.get("supersedes") if isinstance(data, dict) else None) or []:
             if not isinstance(s, dict) or not isinstance(s.get("old"), str):
@@ -475,27 +497,39 @@ class Extractor:
             self.embedder = None
             return None
 
-    def _text_near_duplicate(self, statement: str, pending: set[str] | None = None) -> bool:
+    def _text_near_duplicate(self, statement: str, pending: dict[str, str] | None = None, quote: str = "") -> bool:
         """Paraphrase check that needs no embeddings: word-set Jaccard against every active statement (and the
-        statements queued in this run) at or above ``text_dedup_jaccard``."""
+        statements queued in this run) at or above ``text_dedup_jaccard``. ``quote``: the user's own words behind a
+        user-claimed statement; when they name something the match lacks, it is another rule (``swaps_own_word``)."""
         words = set(_normalize(statement).split())
         if len(words) < 4:
             return False
         neg = has_negation(statement)
-        others = [e.statement for e in self.store.active_entries()] + list(pending or [])
-        for other in others:
+        others = [(e.statement, e.evidence) for e in self.store.active_entries()] + list((pending or {}).items())
+        for other, other_quote in others:
             ow = set(_normalize(other).split())
             if not ow or has_negation(other) != neg:
                 continue  # opposite polarity is a reversal, not a paraphrase
-            if len(words & ow) / len(words | ow) >= self.text_dedup_jaccard:
+            if len(words & ow) / len(words | ow) >= self.text_dedup_jaccard \
+                    and not swaps_own_word(statement, quote, other, other_quote):
                 return True
         return False
 
-    def _near_duplicate(self, embedding: list[float], statement: str = "") -> bool:
-        hits = self.store.search_vector(embedding, top_k=1)
-        if not hits or hits[0][1] < self.dedup_cosine:
-            return False
-        return not statement or has_negation(hits[0][0].statement) == has_negation(statement)
+    def _near_duplicate(self, embedding: list[float], statement: str = "", quote: str = "") -> bool:
+        words = set(_normalize(statement).split())
+        for e, score in self.store.search_vector(embedding, top_k=100):  # a sibling rule can outrank the real duplicate
+            if score < self.dedup_cosine:
+                return False
+            if not statement:
+                return True
+            if has_negation(e.statement) != has_negation(statement):
+                continue
+            # mostly different words with the same meaning is a re-wording; a sibling shares most of its words
+            ow = set(_normalize(e.statement).split())
+            alike = len(words & ow) >= 0.5 * len(words | ow)
+            if not (alike and swaps_own_word(statement, quote, e.statement, e.evidence)):
+                return True
+        return False
 
     def _revoked_match(self, statement: str) -> Entry | None:
         """The user-revoked entry this statement restates, if any: same normalized text, or a word-set paraphrase

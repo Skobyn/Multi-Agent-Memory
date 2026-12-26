@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .config import Config
-from .schema import Entry, TYPE_PREFIX, has_negation, now_iso
+from .schema import TYPE_PREFIX, Entry, has_negation, now_iso, swaps_own_word
 
 
 def _pack(vec: list[float]) -> bytes:
@@ -136,7 +136,8 @@ class LedgerStore:
             # explicit edge -> unknown_current (their premise may have moved; the user decides at the next briefing).
             # Only a user supersession may knock a user-authority entry out of enforcement: otherwise an agent could
             # strip a user constraint by superseding its own entry with an overlapping scope (MemoryDojo 2611.09721).
-            user_ok = ev.get("by") == "user"
+            # The same goes for a user retiring an agent entry: that says nothing about the user's own rules nearby.
+            user_ok = ev.get("by") == "user" and (old is None or old.user_authority)
             orphaned, skipped = set(), []
             for dep in self.dependents_of(ev["old"]):
                 if dep.status == "active" and dep.user_authority and not user_ok:
@@ -241,6 +242,9 @@ class LedgerStore:
                 same = norm(a.statement) == norm(b.statement)
                 if has_negation(a.statement) != has_negation(b.statement):
                     continue  # "Use X" and "Never use X" overlap heavily; never merge across polarity
+                if not same and a.user_authority and b.user_authority and swaps_own_word(
+                        a.statement, a.evidence or a.statement, b.statement, b.evidence or b.statement):
+                    continue  # each names a value the other does not (infra/prod, infra/staging): two user rules
                 if same or (len(aw) >= 4 and len(bw) >= 4 and len(aw & bw) / len(aw | bw) >= jaccard):
                     group.append(b)
                     taken.add(b.id)

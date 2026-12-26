@@ -33,6 +33,20 @@ def has_negation(text: str) -> bool:
     return bool(_NEGATION_RE.search(text))
 
 
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def swaps_own_word(new: str, new_quote: str, old: str, old_quote: str) -> bool:
+    """Does ``new`` put a word of its own user quote in place of a word of ``old`` ("infra/staging" for "infra/prod")?
+    Then it is another rule, not a re-wording. Words the extractor chose itself ("confirmation" for "approval") are not
+    in the quote and do not count. Neither does a word that is only added ("always"): a user who repeats a rule rarely
+    uses the same words, and every repeat would become an entry."""
+    added = (_words(new) & _words(new_quote)) - _words(old)
+    removed = (_words(old) & _words(old_quote) if old_quote else _words(old)) - _words(new)
+    return bool(added and removed)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
