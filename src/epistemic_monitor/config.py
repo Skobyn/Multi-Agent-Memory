@@ -84,6 +84,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "background_on_session_end": True, "on_stop": True, "stop_min_chars": 200,
         "max_concurrent": 2,        # machine-wide cap on extractions that call a model at the same time
         "min_interval_s": 20,       # per-session debounce for prompt-time extraction
+        "withdrawn_wait_s": 3,      # wait for the prompt's own transcript row, to see what it replaced; 0 = off
         "pending_prompts_max": 8,   # user prompts a debounced/busy run skipped, kept for the next run or Stop
     },
     "logging": {"shadow_mode": True, "level": "info"},

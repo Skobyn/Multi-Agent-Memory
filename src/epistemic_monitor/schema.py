@@ -45,6 +45,7 @@ class Provenance:
     timestamp: str = field(default_factory=now_iso)
     confirmed_by_user: bool = False
     extraction_confidence: float = 0.0
+    prompt_id: str = ""  # the user prompt (Claude Code prompt_id) the entry came from, when known (withdrawn.py)
 
 
 @dataclass
@@ -75,7 +76,7 @@ class Entry:
     scope_fingerprint: dict[str, str] = field(default_factory=dict)  # path -> content hash when written (agent premises only)
     evidence: str = ""  # quote the extractor cited at write time (<= 500 chars); previously only in the intervention log
     evidence_unverified: bool = False  # source=user but the quote has no counterpart in the user turns; display tag only
-    revoked_by: str | None = None  # who superseded or retired it ("user" | "agent"); set from the event
+    revoked_by: str | None = None  # who superseded or retired it ("user" | "agent"); set from the event; "withdrawn": its prompt was taken back
 
     @property
     def user_authority(self) -> bool:

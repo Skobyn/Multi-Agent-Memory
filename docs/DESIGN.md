@@ -876,3 +876,17 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-27): prompts the user took back
+
+From `docs/RESEARCH-2026-12-27.md`. `Provenance.prompt_id` names the user prompt an entry came from, when that is clear.
+At UserPromptSubmit (async), `withdrawn.update` waits up to `extraction.withdrawn_wait_s` (3 s, 0 = off) for the prompt's own
+transcript row. Earlier human rows with the same non-null parent, and the prompts below them, were taken back, provided an explicit
+`last-prompt` row follows the prompt (two terminals on one session fork the file the same way without it). A compaction in
+between, a repeated uuid or prompt id, or a missing row means nothing was. Entries from those prompts are hidden from the
+extraction of the replacement (`Extractor.hidden`) and suspended only by a run that read it and succeeded; otherwise the Stop worker does it. A rule the replacement seems to
+repeat (0.6 word overlap, same polarity) that the run did not record stays.
+Suspension is its own ledger event (`withdrawn`): status `unknown_current`, `revoked_by: "withdrawn"`, no cascade, `resolve
+--keep` needs the user, and the agent cannot restate it. Unconfirmed agent entries are retired. Batch extraction and queued
+prompts skip the abandoned branch. The user is told by the next Stop's `systemMessage`. This is the one path that takes a
+user rule out of enforcement without a statement from the user, so any doubt keeps the rule.
