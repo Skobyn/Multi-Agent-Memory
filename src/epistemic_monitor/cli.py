@@ -309,8 +309,9 @@ def ledger(argv: list[str]) -> int:
 
 
 def _extract_one_capture(cfg, store, path: str, session_id: str, budget: float) -> dict:
-    from .hooks import _extractor_for
+    from .hooks import _extractor_for, live_turns
     turns, stats = read_turns(path, after_uuid=store.get_watermark(session_id))
+    turns = live_turns(store, session_id, turns)
     ex = _extractor_for(cfg, store, budget)
     res = ex.run(turns, session_id, mode="full").to_dict() if ex and turns else {"skipped": "no extractor or no turns"}
     ok = ex is not None and not res.get("errors")
@@ -390,6 +391,7 @@ def extract_text(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="em extract-text")
     p.add_argument("path"); p.add_argument("--session", required=True)
     p.add_argument("--role", choices=("user", "assistant"), default="assistant")
+    p.add_argument("--prompt-id", default="")
     p.add_argument("--budget", type=float, default=60.0)
     args = p.parse_args(argv)
     from .hooks import _extractor_for
@@ -404,7 +406,7 @@ def extract_text(argv: list[str]) -> int:
             text = Path(args.path).read_text(encoding="utf-8", errors="replace")
             kind = KIND_USER_TEXT if args.role == "user" else KIND_ASSISTANT_TEXT
             ex = _extractor_for(cfg, store, args.budget)
-            res = ex.run([Turn(uuid="", kind=kind, role=args.role, text=text)], args.session, mode="incremental").to_dict() \
+            res = ex.run([Turn(uuid="", kind=kind, role=args.role, text=text, prompt_id=args.prompt_id)], args.session, mode="incremental").to_dict() \
                 if ex else {"skipped": "no extractor"}
             if store.dirty:
                 write_pinned(cfg, store)
@@ -426,6 +428,7 @@ def extract_prompts(argv: list[str]) -> int:
     p.add_argument("--session", required=True)
     p.add_argument("--budget", type=float, default=60.0)
     args = p.parse_args(argv)
+    from . import withdrawn
     from .hooks import PENDING_PROMPTS, _extractor_for, _requeue, _run_failed
     from .throttle import slot
     cfg = load_config()
@@ -439,12 +442,16 @@ def extract_prompts(argv: list[str]) -> int:
             if ex is None:
                 print(json.dumps({"skipped": "no extractor"}))
                 return 0
-            prompts = [str(x) for x in store.pop_state(args.session, PENDING_PROMPTS) if str(x).strip()]
+            prompts = withdrawn.live_items(store, args.session, store.pop_state(args.session, PENDING_PROMPTS))
             if not prompts:
                 print(json.dumps({"skipped": "nothing pending"}))
                 return 0
-            turns = [Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=t[-12000:], is_injected=looks_injected(t))
-                     for t in prompts]
+            turns = [Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=t[-12000:], is_injected=looks_injected(t), prompt_id=pid)
+                     for t, pid in map(withdrawn.unqueue, prompts)]
+            # a prompt-time run that was skipped or failed left the entries of a taken-back prompt enforced; this one
+            # reads the replacement, so it settles them the same way
+            read = {pid for _, pid in map(withdrawn.unqueue, prompts) if pid}
+            ex.hidden = {e.id for e in withdrawn.ghosts(store, args.session, read)}
             out = None
             try:
                 out = ex.run(turns, args.session, mode="incremental")
@@ -452,6 +459,8 @@ def extract_prompts(argv: list[str]) -> int:
                 if _run_failed(out):   # a failed or cut-short run puts the prompts back (review, 2026-11-18)
                     _requeue(cfg, store, args.session, prompts)
             res = out.to_dict()
+            if ex.hidden and not _run_failed(out):
+                withdrawn.suspend(store, args.session, read, [withdrawn.unqueue(p)[0] for p in prompts], out.added)
             if store.dirty:
                 write_pinned(cfg, store)
             store.log_intervention({"kind": "background_extraction", "source": "pending_prompts", "session_id": args.session,

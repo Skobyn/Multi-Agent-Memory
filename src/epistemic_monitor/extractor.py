@@ -16,6 +16,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import withdrawn
 from .anchors import extract_anchors
 from .llm import LLMClient, LLMError
 from .schema import ENTRY_TYPES, FALSIFIER_KINDS, Entry, Provenance, Scope, has_negation, now_iso
@@ -199,6 +200,17 @@ def evidence_supported(evidence: str, user_texts: list[str], threshold: float = 
     return None if score is None else score >= threshold
 
 
+def source_prompt(evidence: str, by_user: bool, chunk: list[Turn]) -> str:
+    """Id of the prompt an extracted item came from: the only candidate turn's, else the only prompt whose turns quote
+    the evidence word for word. "" when that is not clear, and such an entry is never treated as withdrawn."""
+    turns = [t for t in chunk if (t.is_human if by_user else t.kind == KIND_ASSISTANT_TEXT and t.text.strip())]
+    if len(turns) == 1:
+        return turns[0].prompt_id
+    ev = " ".join(_tokens(evidence))
+    found = {t.prompt_id for t in turns if ev and f" {ev} " in f" {' '.join(_tokens(t.text))} "}
+    return found.pop() if len(found) == 1 else ""
+
+
 def is_broad_falsifier(f: dict[str, Any]) -> bool:
     """A falsifier that would trip on almost any tool call (``**``, ``.*``, ``.``): too wide for an entry the user
     never stated, since a trip makes the gate's verdict hard."""
@@ -260,6 +272,7 @@ class Extractor:
         self.text_dedup_jaccard = text_dedup_jaccard
         self.dedup_cosine, self.max_chars, self.max_calls = dedup_cosine, max_chars_per_call, max_calls
         self.time_budget_s, self.min_confidence = time_budget_s, min_confidence
+        self.hidden: set[str] = set()  # entry ids left out of the ledger view and of dedup (withdrawn.py)
 
     # ------------------------------------------------------------------ public
     def run(self, turns: list[Turn], session_id: str, mode: str = "full") -> ExtractionResult:
@@ -272,7 +285,7 @@ class Extractor:
             if time.monotonic() - t_start > self.time_budget_s:
                 result.errors.append("time budget exhausted before all chunks were processed")
                 break
-            active = self.store.active_entries()
+            active = self._active()
             # the user's own text, minus third-party envelopes inside it (an external event mid-prompt); those
             # segments, and whole user-role turns the harness delivered, are text the user did not write
             split = [split_third_party(t.text) for t in chunk if t.is_human]
@@ -297,24 +310,29 @@ class Extractor:
                         # evidence matching only text the user did not write is not the user's (review 2026-11-19:
                         # a GitHub comment became a user constraint)
                         forged_label_texts(chunk) + third_party,
-                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external)
+                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external, chunk)
         return result
 
     def run_incremental(self, prompt_text: str, prev_assistant_text: str, session_id: str,
-                        earlier_prompts: list[str] | None = None) -> ExtractionResult:
-        """``earlier_prompts``: this session's user prompts that an earlier run skipped (debounced or busy)."""
-        turns: list[Turn] = [Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=p[-12000:], is_injected=looks_injected(p))
-                             for p in earlier_prompts or [] if p.strip()]
+                        earlier_prompts: list[Any] | None = None, prompt_id: str = "",
+                        prev_prompt_id: str = "") -> ExtractionResult:
+        """``earlier_prompts``: this session's user prompts that an earlier run skipped (debounced or busy), as queue
+        items (``withdrawn.queued``)."""
+        turns: list[Turn] = [Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=p[-12000:], is_injected=looks_injected(p),
+                                  prompt_id=pid)
+                             for p, pid in map(withdrawn.unqueue, earlier_prompts or []) if p.strip()]
         if prev_assistant_text.strip():
-            turns.append(Turn(uuid="", kind=KIND_ASSISTANT_TEXT, role="assistant", text=prev_assistant_text[-6000:]))
+            turns.append(Turn(uuid="", kind=KIND_ASSISTANT_TEXT, role="assistant", text=prev_assistant_text[-6000:],
+                              prompt_id=prev_prompt_id))
         turns.append(Turn(uuid="", kind=KIND_USER_TEXT, role="user", text=prompt_text[-12000:],
-                          is_injected=looks_injected(prompt_text)))
+                          is_injected=looks_injected(prompt_text), prompt_id=prompt_id))
         return self.run(turns, session_id, mode="incremental")
 
     # ------------------------------------------------------------------ private
     def _apply(self, data: dict, active: list[Entry], session_id: str, has_user_turn: bool, result: ExtractionResult,
                user_texts: list[str] | None = None, forged_texts: list[str] | None = None,
-               assistant_texts: list[str] | None = None, third_party: list[str] | None = None) -> None:
+               assistant_texts: list[str] | None = None, third_party: list[str] | None = None,
+               chunk: list[Turn] | None = None) -> None:
         """``third_party``: text in this chunk the user did not write (external events, harness-delivered turns).
         When there is any, a claimed user quote too short to judge is not enough for user authority."""
         third_party = [t for t in third_party or [] if t.strip()]
@@ -346,17 +364,26 @@ class Extractor:
                         "kind": "dedup_discarded_user_claim", "entry": existing.id, "session_id": session_id,
                         "evidence": str(c.get("evidence", ""))[:200],
                         "evidence_supported": evidence_supported(str(c.get("evidence", "")), user_texts or [])})
+                self._restated(c, statement, None, claims_user, session_id, chunk)
                 result.skipped_duplicates += 1
                 continue
             if norm in new_statements or self._text_near_duplicate(statement, new_statements):
+                self._restated(c, statement, None, claims_user, session_id, chunk)
                 result.skipped_duplicates += 1
                 continue
             embedding = self._embed(statement)
             if embedding and self._near_duplicate(embedding, statement):
+                self._restated(c, statement, embedding, claims_user, session_id, chunk)
                 result.skipped_duplicates += 1
                 continue
+            prompt_id = source_prompt(str(c.get("evidence", "")), claims_user, chunk or [])
+            if prompt_id and prompt_id in withdrawn.ids(self.store, session_id):   # taken back while this run was going
+                self.store.log_intervention({"kind": "withdrawn_skipped", "statement": statement[:120],
+                                             "prompt_id": prompt_id, "session_id": session_id})
+                result.rejected += 1
+                continue
             # another extraction may have added the same statement since this run began (parallel sessions)
-            if norm in {_normalize(e.statement) for e in self.store.active_entries()}:
+            if norm in {_normalize(e.statement) for e in self._active()}:
                 result.skipped_duplicates += 1
                 continue
             source = "user" if claims_user else "agent"
@@ -364,8 +391,9 @@ class Extractor:
             # come back with a new id when a compaction summary keeps it and the agent restates it
             # (transparent-compact, 2610.20116). Only the user may re-make it, in words found in a user turn.
             tomb = self._revoked_match(statement)
+            # an entry whose prompt was taken back was never revoked: "state it again" is all the user has to do
             if tomb is not None and (source != "user" or (
-                    user_texts and evidence_supported(str(c.get("evidence", "")), user_texts) is False)):
+                    tomb.revoked_by != withdrawn.REVOKED_BY and user_texts and evidence_supported(str(c.get("evidence", "")), user_texts) is False)):
                 self.store.log_intervention({"kind": "resurrection_blocked", "entry": tomb.id, "statement": statement[:120],
                                              "claimed_source": source, "session_id": session_id})
                 result.resurrection_blocked += 1
@@ -413,7 +441,7 @@ class Extractor:
                 scope=scope, falsifiers=falsifiers,
                 anchors=extract_anchors(statement, evidence, rationale, *scope.paths),
                 provenance=Provenance(source=source, session_id=session_id, turn_uuid=str(c.get("turn_uuid", ""))[:64],
-                                      timestamp=now_iso(), confirmed_by_user=(source == "user"), extraction_confidence=conf),
+                                      timestamp=now_iso(), confirmed_by_user=(source == "user"), extraction_confidence=conf, prompt_id=prompt_id),
                 depends_on=depends, evidence=evidence, evidence_unverified=unverified,
             )
             if etype == "premise" and source != "user" and self.store.config.get("drift", "enabled", False):
@@ -442,6 +470,11 @@ class Extractor:
             if not isinstance(s, dict) or not isinstance(s.get("old"), str):
                 continue
             by = "user" if str(s.get("by", "agent")).lower() == "user" and has_user_turn else "agent"
+            prompt_id = source_prompt(str(s.get("evidence", "")), by == "user", chunk or [])
+            if prompt_id and prompt_id in withdrawn.ids(self.store, session_id):
+                self.store.log_intervention({"kind": "withdrawn_skipped", "old": s["old"], "prompt_id": prompt_id,
+                                             "session_id": session_id})
+                continue
             # the user's words must be their own: a SUPERSEDE line or a reversal inside a fence, a "> " quote or a
             # harness envelope in the prompt is quoted material (Role Grounding Attack, 2610.38209). When the prompt
             # held quoted material, evidence too short to judge is not enough, and evidence that matches the quoted
@@ -462,8 +495,28 @@ class Extractor:
                 by = "agent"  # claimed user words that match nothing the user wrote as their own: no user authority
                 self.store.log_intervention({"kind": "supersede_evidence_unverified", "old": s["old"],
                                              "session_id": session_id, "evidence": str(s.get("evidence", ""))[:200]})
-            ok = self.store.supersede(s["old"].strip().upper(), None, str(s.get("reason", ""))[:300], by=by, session_id=session_id)
+            ok = self.store.supersede(s["old"].strip().upper(), None, str(s.get("reason", ""))[:300], by=by, session_id=session_id,
+                                      prompt_id=prompt_id)
             result.superseded.append({"old": s["old"], "by": by, "ok": ok})
+
+    def _active(self) -> list[Entry]:
+        return [e for e in self.store.active_entries() if e.id not in self.hidden]
+
+    def _restated(self, c: dict, statement: str, embedding: list[float] | None, claims_user: bool, session_id: str,
+                  chunk: list[Turn] | None) -> None:
+        """The user said a recorded rule again, in another prompt or session: it no longer rests on the first prompt
+        alone, so taking that one back must not suspend it."""
+        if not claims_user:
+            return
+        words, neg = set(_normalize(statement).split()), has_negation(statement)
+        same = [h[0] for h in self.store.search_vector(embedding, top_k=1 + len(self.hidden))] if embedding else [
+            e for e in self._active() if (ow := set(_normalize(e.statement).split()))
+            and len(words & ow) / len(words | ow) >= self.text_dedup_jaccard]
+        here = source_prompt(str(c.get("evidence", "")), True, chunk or [])
+        for e in same:
+            if e.id not in self.hidden and has_negation(e.statement) == neg and e.provenance.prompt_id \
+                    and (e.provenance.session_id, e.provenance.prompt_id) != (session_id, here):
+                withdrawn.unstamp(self.store, e)
 
     def _embed(self, text: str) -> list[float] | None:
         if self.embedder is None:
@@ -482,7 +535,7 @@ class Extractor:
         if len(words) < 4:
             return False
         neg = has_negation(statement)
-        others = [e.statement for e in self.store.active_entries()] + list(pending or [])
+        others = [e.statement for e in self._active()] + list(pending or [])
         for other in others:
             ow = set(_normalize(other).split())
             if not ow or has_negation(other) != neg:
@@ -492,7 +545,7 @@ class Extractor:
         return False
 
     def _near_duplicate(self, embedding: list[float], statement: str = "") -> bool:
-        hits = self.store.search_vector(embedding, top_k=1)
+        hits = [h for h in self.store.search_vector(embedding, top_k=1 + len(self.hidden)) if h[0].id not in self.hidden]
         if not hits or hits[0][1] < self.dedup_cosine:
             return False
         return not statement or has_negation(hits[0][0].statement) == has_negation(statement)

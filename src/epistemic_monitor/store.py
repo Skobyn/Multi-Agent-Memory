@@ -162,6 +162,11 @@ class LedgerStore:
             if skipped and record:
                 self.log_intervention({"kind": "cascade_skipped", "superseded": ev["old"], "entries": skipped,
                                        "by": ev.get("by"), "session_id": ev.get("session_id", "")})
+        elif kind == "withdrawn":
+            # not a supersession: nobody said the rule was wrong, so nothing cascades and it stays on the review list
+            e = self.get_entry(ev["id"])
+            if e is not None and e.status == "active":
+                self._upsert(Entry.from_dict(e.to_dict() | {"status": "unknown_current", "revoked_by": "withdrawn"}))
         elif kind == "status":
             e = self.get_entry(ev["id"])
             if e is not None:
@@ -249,7 +254,13 @@ class LedgerStore:
                 groups.append(group)
         return groups
 
-    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "") -> bool:
+    def withdraw(self, entry_id: str, prompt_id: str, session_id: str = "") -> None:
+        """Suspend an entry whose prompt the user took back (withdrawn.py)."""
+        self._apply_event({"event": "withdrawn", "id": entry_id, "prompt_id": prompt_id, "session_id": session_id})
+        self.log_intervention({"kind": "entry_withdrawn", "entry": entry_id, "prompt_id": prompt_id, "session_id": session_id})
+
+    def supersede(self, old_id: str, new_id: str | None, reason: str, by: str, session_id: str = "",
+                  prompt_id: str = "") -> bool:
         """Apply the authority rule (DESIGN §3): a user-provenance entry can only be
         superseded with ``by="user"``. Returns False when refused."""
         old = self.get_entry(old_id)
@@ -260,7 +271,7 @@ class LedgerStore:
                                    "reason": reason, "session_id": session_id})
             return False
         self._apply_event({"event": "supersede", "old": old_id, "new": new_id, "reason": reason,
-                           "by": by, "session_id": session_id})
+                           "by": by, "session_id": session_id, **({"prompt_id": prompt_id} if prompt_id else {})})
         return True
 
     def set_embedding(self, entry_id: str, embedding: list[float]) -> None:
@@ -307,7 +318,8 @@ class LedgerStore:
         """Tombstones: superseded or retired entries that carried user authority or that the user revoked. Entries
         the agent revoked on its own are excluded, so the agent can re-make its own decisions."""
         return [e for e in self.entries("superseded") + self.entries("retired")
-                if e.user_authority or e.revoked_by == "user"]
+                if e.user_authority or e.revoked_by == "user"] + [
+                    e for e in self.entries("unknown_current") if e.revoked_by == "withdrawn"]
 
     def needs_review(self) -> list[Entry]:
         """Entries whose premise was superseded (orphaned) or may have moved (unknown_current)."""
@@ -319,12 +331,14 @@ class LedgerStore:
         e = self.get_entry(entry_id)
         if e is None or e.status not in ("orphaned", "unknown_current"):
             return False
-        if not keep and e.user_authority and by != "user":
+        if (not keep or e.revoked_by == "withdrawn") and e.user_authority and by != "user":
             self.log_intervention({"kind": "resolve_refused", "entry": entry_id, "by": by, "session_id": session_id})
             return False
         if keep:
             live = [d for d in e.depends_on if (self.get_entry(d) or Entry(id=d, type="x", statement="")).status == "active"]
-            self._apply_event({"event": "entry_update", "id": e.id, "fields": {"depends_on": live, "status": "active",
+            self._apply_event({"event": "entry_update", "id": e.id, "fields": {"depends_on": live, "status": "active", "revoked_by": None,
+                                                                               # kept on its own account now, not that of its prompt
+                                                                               "provenance": e.provenance.__dict__ | {"prompt_id": ""},
                                                                                "last_verified": now_iso()}})
         else:
             self._apply_event({"event": "status", "id": e.id, "status": "retired", "reason": "resolved at review",

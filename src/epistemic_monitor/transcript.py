@@ -47,6 +47,7 @@ class Turn:
     is_meta: bool = False
     is_injected: bool = False  # a user-role row the harness wrote (task notification, peer message, reminder)
     extra: dict = field(default_factory=dict)
+    prompt_id: str = ""  # the user prompt this row belongs to (own promptId, else inherited from the parent row)
 
     @property
     def is_message(self) -> bool:
@@ -193,10 +194,11 @@ def rows_to_turns(row: dict) -> list[Turn]:
         is_sidechain=bool(row.get("isSidechain", False)),
         is_meta=bool(row.get("isMeta", False)),
         is_injected=injected_origin(row),
+        prompt_id=str(row.get("promptId") or ""),
     )
 
     if rtype == "system" and row.get("subtype") == "compact_boundary":
-        meta = row.get("compactMetadata") or {}
+        meta = row.get("compactMetadata") if isinstance(row.get("compactMetadata"), dict) else {}
         return [Turn(kind=KIND_COMPACT_BOUNDARY, role="system",
                      extra={"trigger": meta.get("trigger"), "pre_tokens": meta.get("preTokens"),
                             "logical_parent": row.get("logicalParentUuid")}, **base)]
@@ -255,6 +257,7 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
     opener = gzip.open if p.suffix == ".gz" else open
     buffered: list[Turn] = []
     found_watermark = after_uuid is None
+    prompt_of: dict[str, str] = {}
     with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             stats.lines += 1
@@ -273,7 +276,11 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
             if row.get("version"):
                 stats.versions.add(str(row["version"]))
             turns = rows_to_turns(row)
+            pid = str(row.get("promptId") or "") or prompt_of.get(str(row.get("parentUuid") or ""), "")
+            if pid and row.get("uuid"):
+                prompt_of[str(row["uuid"])] = pid
             for t in turns:
+                t.prompt_id = pid
                 if t.is_sidechain and not include_sidechain:
                     stats.skipped_sidechain += 1
                     continue

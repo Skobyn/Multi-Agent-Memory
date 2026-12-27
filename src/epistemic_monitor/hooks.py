@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, hooklib, selfguard, withdrawn
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -30,7 +30,7 @@ from .gate import EXTRACTION_INFLIGHT, GatePipeline
 from .llm import make_llm
 from .pinning import render_briefing, render_pinned, render_pinned_ex
 from .store import LedgerStore
-from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, looks_injected, own_words, read_turns,
+from .transcript import (KIND_ASSISTANT_TEXT, KIND_USER_TEXT, capture_transcript, iter_turns, looks_injected, own_words, read_turns,
                          rows_to_turns)
 
 _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.IGNORECASE)
@@ -44,7 +44,8 @@ def _session(payload: dict[str, Any]) -> str:
     return str(payload.get("session_id", "") or "unknown")
 
 
-def _apply_supersede_lines(text: str, by: str, store: LedgerStore, session_id: str) -> list[dict[str, Any]]:
+def _apply_supersede_lines(text: str, by: str, store: LedgerStore, session_id: str,
+                           prompt_id: str = "") -> list[dict[str, Any]]:
     """Apply ``SUPERSEDE <id>: reason`` lines. Only lines in the author's own words count, for every author: a line
     inside a code fence, a ``>`` quote or a harness envelope is quoted material (a PR comment, a pasted chat log, an
     agent showing the syntax) and is ignored and logged as ``supersede_ignored_quoted``, never applied with any
@@ -58,7 +59,7 @@ def _apply_supersede_lines(text: str, by: str, store: LedgerStore, session_id: s
         if eid not in own_ids:
             store.log_intervention({"kind": "supersede_ignored_quoted", "entry": eid, "by": by, "session_id": session_id})
     for m in _SUPERSEDE_RE.finditer(own):
-        ok = store.supersede(m.group(1).upper(), None, m.group(2).strip(), by=by, session_id=session_id)
+        ok = store.supersede(m.group(1).upper(), None, m.group(2).strip(), by=by, session_id=session_id, prompt_id=prompt_id)
         applied.append({"entry": m.group(1).upper(), "by": by, "ok": ok})
         store.log_intervention({"kind": "supersede", "entry": m.group(1).upper(), "by": by, "ok": ok,
                                 "reason": m.group(2).strip(), "session_id": session_id})
@@ -185,6 +186,20 @@ def _last_assistant_text(transcript_path: str | None, max_bytes: int = 400_000) 
             if t.kind == KIND_ASSISTANT_TEXT and not t.is_sidechain and t.text.strip():
                 last = t.text
     return last
+
+
+def _last_assistant_turn(transcript_path: str | None, gone: set[str]) -> tuple[str, str]:
+    """(text, prompt id) of the last assistant text outside the prompts in ``gone``: after a rewind the last one in
+    file order is the reply the user took back."""
+    if not transcript_path or not Path(transcript_path).exists():
+        return "", ""
+    text, pid = _last_assistant_text(transcript_path), ""
+    if gone:
+        text = ""
+        for t in iter_turns(transcript_path):
+            if t.kind == KIND_ASSISTANT_TEXT and t.text.strip() and t.prompt_id not in gone:
+                text, pid = t.text, t.prompt_id
+    return text, pid
 
 
 def _subagent_final_text(transcript_path: str | None, max_bytes: int = 400_000) -> str:
@@ -396,6 +411,12 @@ def session_end(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
 
 
 # ---------------------------------------------------------------- compaction
+def live_turns(store: LedgerStore, sid: str, turns: list) -> list:
+    """Without the turns of prompts the user took back: their rules and the replies to them are not current."""
+    gone = withdrawn.ids(store, sid)
+    return [t for t in turns if t.prompt_id not in gone] if gone else turns
+
+
 def pre_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     path = payload.get("transcript_path")
@@ -404,6 +425,7 @@ def pre_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
     if path and Path(path).exists():
         out = capture_transcript(path, cfg.transcripts_dir, f"{sid}-precompact-{int(time.time())}")
         turns, stats = read_turns(path, after_uuid=store.get_watermark(sid))
+        turns = live_turns(store, sid, turns)
         record.update(file=str(out), lines=stats.lines, parsed=stats.parsed, errors=stats.errors,
                       new_turns=len(turns), compactions_seen=stats.compactions, versions=sorted(stats.versions))
         ex = _extractor_for(cfg, store, float(cfg.get("extraction", "full_time_budget_s", 40)))
@@ -463,62 +485,97 @@ def _run_failed(res: Any) -> bool:
     return res is None or any(not re.match(r"[DCPKR]-\d+:", str(e)) for e in res.errors)
 
 
-def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[str]) -> None:
-    for p in prompts:
-        store.append_state(sid, PENDING_PROMPTS, p[-12000:], int(cfg.get("extraction", "pending_prompts_max", 8)))
+def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[Any]) -> None:
+    for item in prompts:
+        text, pid = withdrawn.unqueue(item)
+        store.append_state(sid, PENDING_PROMPTS, withdrawn.queued(text[-12000:], pid),
+                           int(cfg.get("extraction", "pending_prompts_max", 8)))
 
 
 def user_prompt_submit(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     prompt = str(payload.get("prompt") or "")
+    pid = str(payload.get("prompt_id") or "")
+    injected = looks_injected(prompt)
     # a harness envelope delivered as a prompt (a background task's result, another agent's message) is not the user
-    applied = _apply_supersede_lines(prompt, "agent" if looks_injected(prompt) else "user", store, sid)
+    applied = _apply_supersede_lines(prompt, "agent" if injected else "user", store, sid, pid)
     record: dict[str, Any] = {"kind": "prompt", "session_id": sid, "chars": len(prompt), "supersedes": applied}
-    if cfg.get("extraction", "incremental", True) and len(prompt.strip()) >= 12:
-        last = float(store.get_state(sid, "last_extraction_ts", 0) or 0)
-        min_gap = float(cfg.get("extraction", "min_interval_s", 20))
-        if time.time() - last < min_gap:
-            record["extraction"] = {"skipped": "debounced", "seconds_since_last": round(time.time() - last, 1)}
-        else:
-            from .throttle import slot
-            with slot("extraction", int(cfg.get("extraction", "max_concurrent", 2))) as got:
-                if not got:
-                    record["extraction"] = {"skipped": "busy", "max_concurrent": int(cfg.get("extraction", "max_concurrent", 2))}
-                else:
-                    ex = _extractor_for(cfg, store, float(cfg.get("extraction", "incremental_time_budget_s", 20)))
-                    if ex is not None:
-                        store.set_state(sid, "last_extraction_ts", time.time())
-                        prev = _last_assistant_text(payload.get("transcript_path"))
-                        earlier = [str(p) for p in store.pop_state(sid, PENDING_PROMPTS)]
-                        room = int(cfg.get("extraction", "max_chars_per_call", 24000)) - len(prompt[-12000:]) - len(prev[-6000:])
-                        if sum(len(p[-12000:]) for p in earlier) > room:
-                            # they would push the current prompt (the one the gate may be waiting for) past the first
-                            # chunk; leave them for the Stop worker (review, 2026-11-18)
-                            _requeue(cfg, store, sid, earlier)
-                            record["earlier_prompts_deferred"] = len(earlier)
-                            earlier = []
-                        # read boundary (2611.19264): the gate waits for this run before denying on a user entry
-                        started = time.time()
-                        store.set_state(sid, EXTRACTION_INFLIGHT, started)
-                        res = None
-                        try:
-                            res = ex.run_incremental(prompt, prev, sid, earlier)
-                            record["extraction"] = res.to_dict()
-                        finally:
-                            store.clear_state_if(sid, EXTRACTION_INFLIGHT, started)   # a later run's marker stays
-                            if _run_failed(res):
-                                # a failed or cut-short run keeps every prompt it was given, the current one included
-                                _requeue(cfg, store, sid, earlier + ([prompt] if not looks_injected(prompt) else []))
-                                record["requeued"] = True
-                        if earlier:
-                            record["extraction"]["earlier_prompts"] = len(earlier)
-        if "skipped" in (record.get("extraction") or {}) and not looks_injected(prompt):
-            # a skipped user prompt used to be read again only at compaction or session end: a rule stated in a quick
-            # follow-up went unrecorded, and a revision in it never reached the gate. Keep it for the next run or Stop.
-            _requeue(cfg, store, sid, [prompt])
-            record["extraction"]["queued"] = True
+    extract = bool(cfg.get("extraction", "incremental", True)) and len(prompt.strip()) >= 12
+    # read boundary (2611.19264): the gate waits for this run before denying on a user entry, from before the check for
+    # a taken-back prompt until the replacement has been read
+    started = time.time()
+    wait_s = float(cfg.get("extraction", "withdrawn_wait_s", 3))
+    if extract:
+        store.set_state(sid, EXTRACTION_INFLIGHT, started)
+    try:
+        if pid and wait_s > 0 and not injected:
+            try:
+                gone = withdrawn.update(store, sid, payload.get("transcript_path"), pid, wait_s)
+            except Exception as e:  # noqa: BLE001 - an unknown row shape: nothing was taken back, the prompt is still read
+                gone, record["withdrawn_error"] = set(), str(e)[:200]
+            if gone:
+                record["withdrawn_prompts"] = sorted(gone)
+        ghosts = withdrawn.ghosts(store, sid, {pid}) if pid else []
+        if extract:
+            _extract_prompt(payload, cfg, store, sid, prompt, pid, ghosts, record)
+        elif ghosts:   # too short to state a rule, so there is nothing to read first
+            queued = [withdrawn.unqueue(x)[0] for x in store.get_state(sid, PENDING_PROMPTS) or []]
+            record["suspended"] = withdrawn.suspend(store, sid, {pid}, [prompt, *queued], [])
+    finally:
+        if extract:
+            store.clear_state_if(sid, EXTRACTION_INFLIGHT, started)   # a later run's marker stays
     store.log_intervention(record)
     return None
+
+
+def _extract_prompt(payload: dict[str, Any], cfg: Config, store: LedgerStore, sid: str, prompt: str, pid: str,
+                    ghosts: list[Any], record: dict[str, Any]) -> None:
+    """Prompt-time extraction. ``ghosts`` (entries from a prompt the user took back) are hidden from the run, so a rule
+    repeated in ``prompt`` is recorded again, and suspended only once it has succeeded."""
+    me = withdrawn.queued(prompt, pid)
+    last = float(store.get_state(sid, "last_extraction_ts", 0) or 0)
+    min_gap = float(cfg.get("extraction", "min_interval_s", 20))
+    if time.time() - last < min_gap and not ghosts:
+        record["extraction"] = {"skipped": "debounced", "seconds_since_last": round(time.time() - last, 1)}
+    else:
+        from .throttle import slot
+        with slot("extraction", int(cfg.get("extraction", "max_concurrent", 2))) as got:
+            if not got:
+                record["extraction"] = {"skipped": "busy", "max_concurrent": int(cfg.get("extraction", "max_concurrent", 2))}
+            else:
+                ex = _extractor_for(cfg, store, float(cfg.get("extraction", "incremental_time_budget_s", 20)))
+                if ex is not None:
+                    store.set_state(sid, "last_extraction_ts", time.time())
+                    prev, prev_pid = _last_assistant_turn(payload.get("transcript_path"), withdrawn.ids(store, sid))
+                    earlier = withdrawn.live_items(store, sid, store.pop_state(sid, PENDING_PROMPTS))
+                    read, texts = {pid}, [prompt, *(withdrawn.unqueue(p)[0] for p in earlier)]
+                    room = int(cfg.get("extraction", "max_chars_per_call", 24000)) - len(prompt[-12000:]) - len(prev[-6000:])
+                    if sum(len(withdrawn.unqueue(p)[0][-12000:]) for p in earlier) > room:
+                        # they would push the current prompt (the one the gate may be waiting for) past the first
+                        # chunk; leave them for the Stop worker (review, 2026-11-18)
+                        _requeue(cfg, store, sid, earlier)
+                        record["earlier_prompts_deferred"] = len(earlier)
+                        earlier = []
+                    read |= {q for _, q in map(withdrawn.unqueue, earlier) if q}
+                    ex.hidden = {e.id for e in withdrawn.ghosts(store, sid, read)}
+                    res = None
+                    try:
+                        res = ex.run_incremental(prompt, prev, sid, earlier, pid, prev_pid)
+                        record["extraction"] = res.to_dict()
+                    finally:
+                        if _run_failed(res):
+                            # a failed or cut-short run keeps every prompt it was given, the current one included
+                            _requeue(cfg, store, sid, earlier + ([me] if not looks_injected(prompt) else []))
+                            record["requeued"] = True
+                    if earlier:
+                        record["extraction"]["earlier_prompts"] = len(earlier)
+                    if ex.hidden and not _run_failed(res):
+                        record["suspended"] = withdrawn.suspend(store, sid, read, texts, res.added)
+    if "skipped" in (record.get("extraction") or {}) and not looks_injected(prompt):
+        # a skipped user prompt used to be read again only at compaction or session end: a rule stated in a quick
+        # follow-up went unrecorded, and a revision in it never reached the gate. Keep it for the next run or Stop.
+        _requeue(cfg, store, sid, [me])
+        record["extraction"]["queued"] = True
 
 
 def _pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
@@ -706,11 +763,15 @@ def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, 
         tmp.mkdir(parents=True, exist_ok=True)
         f = tmp / f"{sid}-stop-{int(time.time() * 1000)}.txt"
         f.write_text(last, encoding="utf-8")
-        record["background_pid"] = background.spawn(cfg, ["extract-text", str(f), "--session", sid, "--role", "assistant"])
+        record["background_pid"] = background.spawn(cfg, ["extract-text", str(f), "--session", sid, "--role", "assistant",
+                                                             "--prompt-id", str(payload.get("prompt_id") or "")])
     if cfg.get("extraction", "incremental", True) and store.get_state(sid, PENDING_PROMPTS):
         # the worker reads the prompts from the store, not from a file the agent could rewrite first
         record["pending_prompts_pid"] = background.spawn(cfg, ["extract-prompts", "--session", sid])
     store.log_intervention(record)
+    note = withdrawn.pop_notice(store, sid)
+    if note:   # the prompt hook that found it is async, so the user is told here
+        output = {**(output or {}), "systemMessage": note}
     return output  # at most one block per turn (stop_hook_active guard)
 
 
