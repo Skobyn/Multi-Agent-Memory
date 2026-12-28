@@ -876,3 +876,12 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-28): words given outside the prompt box
+
+From `docs/RESEARCH-2026-12-28.md` (2612.32538, 2612.26529). Answers to `AskUserQuestion` and text typed while refusing
+a call or plan are read from harness-written transcript fields as turns of kind `user_answer` (`person_turns`). Hook-,
+host- and timeout-supplied answers are skipped. They get their own extraction call (`run_answers`), and only entries the
+user's own words back are kept. A dialog never supersedes an entry; a typed refusal may. These turns are not `is_human`,
+so they grant no ledger command. Stop spawns `em-hook extract-answers` when the transcript gained such a row; state
+`answers_done` keeps any row from being read twice.
