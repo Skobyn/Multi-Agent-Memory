@@ -26,6 +26,7 @@ KIND_TOOL_USE = "tool_use"
 KIND_TOOL_RESULT = "tool_result"
 KIND_COMPACT_BOUNDARY = "compact_boundary"
 KIND_COMPACT_SUMMARY = "compact_summary"
+KIND_USER_ANSWER = "user_answer"  # words a person gave in a dialog or while refusing a call (see person_turns)
 KIND_OTHER = "other"
 
 
@@ -242,6 +243,79 @@ def rows_to_turns(row: dict) -> list[Turn]:
     return [Turn(kind=KIND_OTHER, role=rtype if rtype in ("user", "assistant", "system") else "", **base)]
 
 
+VIA_DIALOG, VIA_REFUSAL = "dialog", "refusal"
+
+
+@dataclass(frozen=True)
+class CallNote:
+    """What ``person_turns`` needs of a tool call. The inputs themselves are not kept: a Write holds a whole file."""
+    name: str
+    path: str = ""
+    command: str = ""
+    questions: frozenset[str] = frozenset()
+
+    @classmethod
+    def of(cls, t: Turn) -> "CallNote":
+        ti = t.tool_input or {}
+        qs = ti.get("questions") if t.tool_name == "AskUserQuestion" else None
+        return cls(t.tool_name, str(ti.get("file_path") or ti.get("notebook_path") or "")[:1000], str(ti.get("command") or "")[:300],
+                   frozenset(str(q.get("question")) for q in qs if isinstance(q, dict)) if isinstance(qs, list) else frozenset())
+
+    def brief(self, cwd: str) -> str:
+        """The refused path or command. A plan has neither, so its text is left out: it is the agent's, and "drop
+        step 4" next to the plan became a lasting rule (review, 2026-12-28)."""
+        path, root = self.path, cwd.rstrip("/") + "/"
+        if cwd and path.startswith(root):
+            path = path[len(root):]   # the gate matches project-relative paths; a rule on the absolute one never fires
+        return " ".join((path or self.command).split())[:300]
+
+
+def person_turns(row: dict, calls: dict[str, CallNote]) -> list[Turn]:
+    """Words the user gave outside the prompt box, which the transcript stores in tool-result rows: answers to
+    ``AskUserQuestion``, and text typed while refusing a call or a plan. ``calls`` maps tool_use ids to their calls; the row's own is removed.
+
+    Only fields Claude Code itself writes on the row count, never the result text, which any tool can print. They are
+    undocumented (seen in 2.1.358), so a missing or unexpected field means nothing is returned. Not returned: answers
+    supplied by a hook (``source: "hook"``) or an SDK host (no ``annotations``: a script and a person cannot be told
+    apart there), a dialog that closed on its idle timeout, and subagent rows.
+
+    These turns have their own kind and are produced only by ``iter_turns``. So they are never the "last human turn"
+    that grants a ledger command, and never reach the SUPERSEDE line parser: the agent writes the question."""
+    if row.get("type") != "user" or row.get("isSidechain") or row.get("isMeta") or injected_origin(row):
+        return []
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    ids = [str(b.get("tool_use_id", "")) for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+        if isinstance(content, list) else []
+    decision = row.get("permissionDecision")
+    if len(ids) != 1 or not isinstance(decision, dict):
+        return []
+    call = calls.pop(ids[0], None)
+    base = dict(uuid=str(row.get("uuid") or ""), parent_uuid=row.get("parentUuid"), role="user",
+                timestamp=str(row.get("timestamp", "")), session_id=str(row.get("sessionId", "")),
+                version=str(row.get("version", "")), raw_type="user", kind=KIND_USER_ANSWER, tool_use_id=ids[0])
+    feedback = row.get("userFeedback")
+    if row.get("toolDenialKind") == "user-rejected" and decision.get("source") == "user_reject":
+        if not isinstance(feedback, str) or not feedback.strip():
+            return []
+        return [Turn(text=feedback.strip(), tool_name=call.name if call else "",
+                     extra={"via": VIA_REFUSAL, "about": call.brief(str(row.get("cwd") or "")) if call else ""}, **base)]
+    res = row.get("toolUseResult")
+    if call is None or call.name != "AskUserQuestion" or not isinstance(res, dict) \
+            or decision.get("source") != "user_temporary" or row.get("executedInput") is not None \
+            or not isinstance(res.get("annotations"), dict) or not isinstance(res.get("answers"), dict) \
+            or any("afk" in str(k).lower() for k in (*res, *row)):
+        return []
+    out = []
+    for question, answer in res["answers"].items():
+        if isinstance(answer, list):
+            answer = ", ".join(str(a) for a in answer)
+        if question in call.questions and isinstance(answer, str) and answer.strip():
+            out.append(Turn(text=answer.strip(), tool_name=call.name,
+                            extra={"via": VIA_DIALOG, "about": " ".join(str(question).split())[:600]}, **base))
+    return out
+
+
 def iter_turns(path: str | Path, after_uuid: str | None = None,
                include_sidechain: bool = False, stats: ReadStats | None = None) -> Iterator[Turn]:
     """Yield Turns from a transcript, optionally only those after ``after_uuid``.
@@ -255,6 +329,7 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
     opener = gzip.open if p.suffix == ".gz" else open
     buffered: list[Turn] = []
     found_watermark = after_uuid is None
+    calls: dict[str, CallNote] = {}
     with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             stats.lines += 1
@@ -273,7 +348,8 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
             if row.get("version"):
                 stats.versions.add(str(row["version"]))
             turns = rows_to_turns(row)
-            for t in turns:
+            calls.update((t.tool_use_id, CallNote.of(t)) for t in turns if t.kind == KIND_TOOL_USE and t.tool_use_id)
+            for t in turns + person_turns(row, calls):
                 if t.is_sidechain and not include_sidechain:
                     stats.skipped_sidechain += 1
                     continue
@@ -281,11 +357,11 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
                     stats.compactions += 1
                 if t.uuid:
                     stats.last_uuid = t.uuid
+                if after_uuid is not None and t.uuid == after_uuid:  # every turn of the watermark row, not just the first
+                    found_watermark = True
+                    buffered.clear()
+                    continue
                 if not found_watermark:
-                    if t.uuid == after_uuid:
-                        found_watermark = True
-                        buffered.clear()
-                        continue
                     buffered.append(t)
                     continue
                 yield t

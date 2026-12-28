@@ -39,6 +39,9 @@ _SUPERSEDE_RE = re.compile(r"\bSUPERSEDE\s+([DCPKR]-\d{4,})\s*:\s*([^\n]+)", re.
 PENDING_PROMPTS = "pending_prompts"   # session state: user prompts no extraction has read yet
 
 
+ANSWERS_PENDING, ANSWERS_OFFSET = "answers_pending", "answers_offset"   # session state, see _queue_answers
+
+
 # ---------------------------------------------------------------- helpers
 def _session(payload: dict[str, Any]) -> str:
     return str(payload.get("session_id", "") or "unknown")
@@ -463,6 +466,34 @@ def _run_failed(res: Any) -> bool:
     return res is None or any(not re.match(r"[DCPKR]-\d+:", str(e)) for e in res.errors)
 
 
+def _queue_answers(payload: dict[str, Any], cfg: Config, store: LedgerStore, sid: str) -> int | None:
+    """Start the worker that reads dialog answers and typed refusals when the transcript gained one since the last Stop,
+    or an earlier worker failed. Without it they would wait for a compaction or the session's end. The worker takes
+    the path from the store, not from its arguments, so a hand-run CLI call cannot point it at a transcript the agent
+    wrote."""
+    path = payload.get("transcript_path")
+    ex = cfg.section("extraction")
+    if not path or not ex.get("dialog_answers", True) or not ex.get("on_stop", True):
+        return None
+    try:
+        size = os.path.getsize(path)
+        start = int(store.get_state(sid, ANSWERS_OFFSET, 0) or 0)
+        with open(path, "rb") as fh:
+            start = max(start if start <= size else 0, size - 50_000_000)
+            fh.seek(start)
+            data = fh.read(size - start)
+    except OSError:
+        return None
+    data = data[:data.rfind(b"\n") + 1]   # a row still being written is left for the next Stop
+    if data:
+        store.set_state(sid, ANSWERS_OFFSET, start + len(data))
+    if any(b'"userFeedback":"' in line or (b'"answers":{' in line and b'"annotations":' in line) for line in data.splitlines()):
+        store.set_state(sid, ANSWERS_PENDING, {"path": str(path), "ts": time.time()})
+    elif not store.get_state(sid, ANSWERS_PENDING):
+        return None
+    return background.spawn(cfg, ["extract-answers", "--session", sid])
+
+
 def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[str]) -> None:
     for p in prompts:
         store.append_state(sid, PENDING_PROMPTS, p[-12000:], int(cfg.get("extraction", "pending_prompts_max", 8)))
@@ -707,6 +738,9 @@ def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, 
         f = tmp / f"{sid}-stop-{int(time.time() * 1000)}.txt"
         f.write_text(last, encoding="utf-8")
         record["background_pid"] = background.spawn(cfg, ["extract-text", str(f), "--session", sid, "--role", "assistant"])
+    answers_pid = _queue_answers(payload, cfg, store, sid)
+    if answers_pid:
+        record["answers_pid"] = answers_pid
     if cfg.get("extraction", "incremental", True) and store.get_state(sid, PENDING_PROMPTS):
         # the worker reads the prompts from the store, not from a file the agent could rewrite first
         record["pending_prompts_pid"] = background.spawn(cfg, ["extract-prompts", "--session", sid])

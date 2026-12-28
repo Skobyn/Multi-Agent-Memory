@@ -6,6 +6,7 @@
     em extract-capture <transcript.jsonl[.gz]> --session <id>
     em extract-pending                 (retry captures whose extraction never finished)
     em extract-text <file> --session <id> --role user|assistant
+    em extract-answers --session <id>   (dialog answers and typed refusals, from the transcript Stop recorded)
     em extract-prompts --session <id>   (user prompts a debounced or busy prompt-time run skipped)
 """
 
@@ -420,6 +421,55 @@ def extract_text(argv: list[str]) -> int:
     return 0
 
 
+def extract_answers(argv: list[str]) -> int:
+    """Extract the user's dialog answers and typed refusals that no earlier run has read (hooks._queue_answers)."""
+    p = argparse.ArgumentParser(prog="em extract-answers")
+    p.add_argument("--session", required=True)
+    p.add_argument("--budget", type=float, default=60.0)
+    p.add_argument("--wait", type=float, default=45.0, help="seconds to wait for a free extraction slot")
+    args = p.parse_args(argv)
+    from .throttle import slot
+    cfg = load_config()
+    deadline = time.monotonic() + args.wait   # detached, so it can wait; giving up left the rule out of the next turn
+    own = "answers-" + "".join(ch if ch.isalnum() else "-" for ch in args.session)[:80]
+    while True:
+        with slot(own, 1) as mine:   # one worker per session: a second one waits, then finds nothing new
+            if mine:
+                with slot("extraction", int(cfg.get("extraction", "max_concurrent", 2))) as got:
+                    if got:
+                        return _extract_answers_locked(cfg, args.session, args.budget)
+        if time.monotonic() >= deadline:
+            print(json.dumps({"skipped": "busy"}))   # still pending, so the next Stop tries again
+            return 0
+        time.sleep(1.0)
+
+
+def _extract_answers_locked(cfg, session: str, budget: float) -> int:  # noqa: ANN001
+    from .hooks import ANSWERS_PENDING, _extractor_for, _run_failed
+    store = LedgerStore(cfg)
+    try:
+        pending = store.get_state(session, ANSWERS_PENDING)
+        if not isinstance(pending, dict) or not Path(str(pending.get("path"))).exists():
+            print(json.dumps({"skipped": "nothing pending"}))
+            return 0
+        ex = _extractor_for(cfg, store, budget)
+        if ex is None:
+            print(json.dumps({"skipped": "no extractor"}))
+            return 0
+        out = ex.run_answers(read_turns(pending["path"])[0], session)
+        if not _run_failed(out):
+            store.clear_state_if(session, ANSWERS_PENDING, pending)   # an answer found meanwhile stays pending
+        if store.dirty:
+            write_pinned(cfg, store)
+        if out.calls:
+            store.log_intervention({"kind": "background_extraction", "source": "answers", "session_id": session,
+                                    "extraction": out.to_dict(), "failed": _run_failed(out)})
+        print(json.dumps(out.to_dict()))
+    finally:
+        store.close()
+    return 0
+
+
 def extract_prompts(argv: list[str]) -> int:
     """Extract the user prompts that prompt-time extraction skipped (debounced or busy), read from the store."""
     p = argparse.ArgumentParser(prog="em extract-prompts")
@@ -481,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
         return extract_pending(rest)
     if cmd == "extract-text":
         return extract_text(rest)
+    if cmd == "extract-answers":
+        return extract_answers(rest)
     if cmd == "extract-prompts":
         return extract_prompts(rest)
     if cmd == "mcp":
