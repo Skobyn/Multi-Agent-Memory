@@ -876,3 +876,11 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-29): unread turns stay unread
+
+From `docs/RESEARCH-2026-12-29.md` (2612.42782). The extraction watermark moves only past turns the extractor read, at
+PreCompact and in the background worker; the next compaction or session end reads the rest. A pass with more than
+`extraction.max_calls` chunks reduces the older ones to the user's turns and the end of the reply each answers. A chunk
+that fails three times while later ones succeed is stepped over (`extraction_chunk_skipped`). A quote found only in turns
+older than a revocation cannot re-make the revoked entry. The worker skips captures older than the watermark.

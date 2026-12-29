@@ -64,6 +64,7 @@ class ReadStats:
     parsed: int = 0
     errors: int = 0
     skipped_sidechain: int = 0
+    watermark_found: bool = True
     compactions: int = 0
     last_uuid: str | None = None
     versions: set[str] = field(default_factory=set)
@@ -289,6 +290,7 @@ def iter_turns(path: str | Path, after_uuid: str | None = None,
                     buffered.append(t)
                     continue
                 yield t
+    stats.watermark_found = found_watermark
     if not found_watermark:
         # Watermark never seen: replay everything we buffered.
         for t in buffered:
