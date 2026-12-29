@@ -309,13 +309,20 @@ def ledger(argv: list[str]) -> int:
 
 
 def _extract_one_capture(cfg, store, path: str, session_id: str, budget: float) -> dict:
-    from .hooks import _extractor_for
-    turns, stats = read_turns(path, after_uuid=store.get_watermark(session_id))
+    from .hooks import _extractor_for, advance_watermark
+    mark = store.get_watermark(session_id)
+    turns, stats = read_turns(path, after_uuid=mark)
+    if not stats.watermark_found:   # the live session read past this older capture
+        store.log_intervention({"kind": "background_extraction", "source": "capture", "session_id": session_id, "file": path,
+                                "extraction": {"skipped": "capture predates the watermark"}, "complete": True})
+        return {"skipped": "capture predates the watermark", "complete": True}
     ex = _extractor_for(cfg, store, budget)
-    res = ex.run(turns, session_id, mode="full").to_dict() if ex and turns else {"skipped": "no extractor or no turns"}
-    ok = ex is not None and not res.get("errors")
-    if ok and stats.last_uuid:
-        store.set_watermark(session_id, stats.last_uuid)
+    out = ex.run(turns, session_id, mode="full") if ex and turns else None
+    res = out.to_dict() if out else {"skipped": "no extractor or no turns"}
+    if out and store.get_watermark(session_id) != mark:   # another run moved it meanwhile: never move it back
+        ok = False
+    else:
+        ok = advance_watermark(store, session_id, out, stats.last_uuid) if out else ex is not None
     if store.dirty:
         write_pinned(cfg, store)
     store.log_intervention({"kind": "background_extraction", "source": "capture", "session_id": session_id,
@@ -366,6 +373,8 @@ def _extract_pending_locked(cfg, pending_dir, budget: float) -> int:  # noqa: AN
         for marker in sorted(pending_dir(cfg).glob("*.json")):
             try:
                 info = json.loads(marker.read_text(encoding="utf-8"))
+            except FileNotFoundError:   # a newer session end replaced it
+                continue
             except ValueError:
                 marker.unlink(missing_ok=True)
                 continue

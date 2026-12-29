@@ -10,6 +10,7 @@ under the authority rule. Gate Tiers 1–3 are Phase 2.
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -388,7 +389,10 @@ def session_end(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
     out = capture_transcript(path, cfg.transcripts_dir, f"{sid}-end-{int(time.time())}") if path else None
     pid = None
     if out is not None and out.exists() and cfg.get("extraction", "background_on_session_end", True):
-        mark_pending(cfg, out, sid)
+        new = mark_pending(cfg, out, sid)
+        for old in pending_dir(cfg).glob(f"{glob.escape(sid)}-end-*.json"):
+            if old != new:
+                old.unlink(missing_ok=True)   # this capture contains the older one
         pid = background.spawn(cfg, ["extract-pending"])
     store.log_intervention({"kind": "capture", "event": "session_end", "reason": payload.get("reason"),
                             "file": str(out) if out else None, "background_pid": pid, "session_id": sid})
@@ -408,9 +412,9 @@ def pre_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
                       new_turns=len(turns), compactions_seen=stats.compactions, versions=sorted(stats.versions))
         ex = _extractor_for(cfg, store, float(cfg.get("extraction", "full_time_budget_s", 40)))
         if ex is not None and turns:
-            record["extraction"] = ex.run(turns, sid, mode="full").to_dict()
-        if stats.last_uuid:
-            store.set_watermark(sid, stats.last_uuid)
+            res = ex.run(turns, sid, mode="full")
+            record["extraction"] = res.to_dict()
+            record["complete"] = advance_watermark(store, sid, res, stats.last_uuid)
     else:
         record["file"] = None
         record["note"] = "transcript_path missing"
@@ -461,6 +465,27 @@ def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
 def _run_failed(res: Any) -> bool:
     """A model error or an exhausted budget; a per-entry validation error ("D-0003: ...") is not a failed run."""
     return res is None or any(not re.match(r"[DCPKR]-\d+:", str(e)) for e in res.errors)
+
+
+def advance_watermark(store: LedgerStore, sid: str, res: Any, last_uuid: str | None) -> bool:
+    """Move past what was read; the next compaction or session end reads the rest. True when nothing is left."""
+    if not _run_failed(res):
+        if last_uuid:
+            store.set_watermark(sid, last_uuid)
+        return True
+    if res is None:
+        return False
+    if res.read_uuid:
+        store.set_watermark(sid, res.read_uuid)
+    elif res.read_after_failure:   # the model answers, this chunk does not: three tries, then step over it
+        mark = store.get_watermark(sid) or "start"   # not the chunk: its end moves as the transcript grows
+        prev = store.get_state(sid, "stuck_chunk") or ["", 0]
+        tries = prev[1] + 1 if prev[0] == mark else 1
+        store.set_state(sid, "stuck_chunk", [mark, tries])
+        if tries >= 3:
+            store.set_watermark(sid, res.failed_uuid)
+            store.log_intervention({"kind": "extraction_chunk_skipped", "session_id": sid, "through": res.failed_uuid})
+    return False
 
 
 def _requeue(cfg: Config, store: LedgerStore, sid: str, prompts: list[str]) -> None:

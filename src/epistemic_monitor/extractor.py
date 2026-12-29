@@ -13,7 +13,7 @@ import fnmatch
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .anchors import extract_anchors
@@ -82,11 +82,16 @@ class ExtractionResult:
     llm_latency_ms: int = 0
     input_tokens: int = 0
     errors: list[str] = field(default_factory=list)
+    agent_turns_skipped: int = 0   # oversized pass: older turns the user did not write, left out to fit max_calls
+    read_uuid: str = ""     # last turn of the unbroken run of chunks read from the start
+    failed_uuid: str = ""   # last turn of the first chunk that failed
+    read_after_failure: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"added": [e.id for e in self.added], "superseded": self.superseded,
                 "skipped_duplicates": self.skipped_duplicates, "resurrection_blocked": self.resurrection_blocked, "rejected": self.rejected, "forged_user_source": self.forged_user_source, "calls": self.calls,
-                "llm_latency_ms": self.llm_latency_ms, "input_tokens": self.input_tokens, "errors": self.errors[:5]}
+                "llm_latency_ms": self.llm_latency_ms, "input_tokens": self.input_tokens,
+                "agent_turns_skipped": self.agent_turns_skipped, "errors": self.errors[:5]}
 
 
 BODY_INDENT = "  | "
@@ -167,6 +172,37 @@ def chunk_turns(turns: list[Turn], max_chars: int) -> list[list[Turn]]:
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def fit_chunks(turns: list[Turn], max_chars: int, max_calls: int) -> tuple[list[list[Turn]], int]:
+    """(chunks oldest first, number of agent turns left out). When there are more chunks than calls, the older ones are
+    reduced to the turns the user wrote, keeping as many of the newest chunks whole as fit: an early "never do X" must
+    not be cut to make room for tool calls. Still more than ``max_calls`` chunks means the user's words alone do not fit."""
+    chunks = chunk_turns(turns, max_chars)
+    if len(chunks) <= max_calls:
+        return chunks, 0
+    for whole in range(max_calls, -1, -1):
+        older = [t for c in chunks[:len(chunks) - whole] for t in c]
+        human = [t for t in older if t.is_human]
+        kept, prev = [], None   # with each user turn, the end of the reply it answers: "yes, do that" means nothing alone
+        for t in older:
+            if t.is_human:
+                kept += ([replace(prev, text=prev.text[-2000:])] if prev else []) + [t]
+                prev = None
+            elif t.kind == KIND_ASSISTANT_TEXT:
+                prev = t
+        for part in (kept, human):
+            fitted = chunk_turns(part, max_chars) + chunks[len(chunks) - whole:]
+            if len(fitted) <= max_calls:
+                return fitted, len(older) - len(part)
+    return fitted, len(older) - len(human)
+
+
+def _replayed(evidence: str, tomb: Entry, turns: list[Turn]) -> bool:
+    """The quote is the utterance the revoked entry came from, read again: every turn it matches predates the revocation."""
+    quoted = [t for t in turns if evidence_supported(evidence, [t.text])]
+    return bool(quoted) and all(t.timestamp and t.timestamp[:19] < (tomb.valid_to or "")[:19]
+                                and evidence_supported(tomb.evidence, [t.text]) for t in quoted)
 
 
 def _normalize(s: str) -> str:
@@ -258,7 +294,7 @@ class Extractor:
                  min_confidence: float = 0.5) -> None:
         self.store, self.llm, self.embedder = store, llm, embedder
         self.text_dedup_jaccard = text_dedup_jaccard
-        self.dedup_cosine, self.max_chars, self.max_calls = dedup_cosine, max_chars_per_call, max_calls
+        self.dedup_cosine, self.max_chars, self.max_calls = dedup_cosine, max_chars_per_call, max(1, max_calls)
         self.time_budget_s, self.min_confidence = time_budget_s, min_confidence
 
     # ------------------------------------------------------------------ public
@@ -268,7 +304,10 @@ class Extractor:
         if not any(t.kind in (KIND_USER_TEXT, KIND_ASSISTANT_TEXT) and t.text.strip() for t in turns):
             return result
         t_start = time.monotonic()
-        for chunk in chunk_turns(turns, self.max_chars)[-self.max_calls:]:
+        chunks, result.agent_turns_skipped = fit_chunks(turns, self.max_chars, self.max_calls)
+        if len(chunks) > self.max_calls:
+            result.errors.append(f"{len(chunks) - self.max_calls} of {len(chunks)} chunks not read (max_calls)")
+        for chunk in chunks[:self.max_calls]:   # oldest first, so the watermark can follow
             if time.monotonic() - t_start > self.time_budget_s:
                 result.errors.append("time budget exhausted before all chunks were processed")
                 break
@@ -289,6 +328,7 @@ class Extractor:
             except LLMError as e:
                 result.errors.append(str(e)[:300])
                 result.calls += 1
+                result.failed_uuid = result.failed_uuid or chunk[-1].uuid
                 continue
             result.calls += 1
             result.llm_latency_ms += comp.latency_ms
@@ -297,7 +337,12 @@ class Extractor:
                         # evidence matching only text the user did not write is not the user's (review 2026-11-19:
                         # a GitHub comment became a user constraint)
                         forged_label_texts(chunk) + third_party,
-                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external)
+                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external,
+                        [t for t in chunk if t.is_human])
+            if result.failed_uuid:
+                result.read_after_failure = True
+            else:
+                result.read_uuid = chunk[-1].uuid
         return result
 
     def run_incremental(self, prompt_text: str, prev_assistant_text: str, session_id: str,
@@ -314,7 +359,8 @@ class Extractor:
     # ------------------------------------------------------------------ private
     def _apply(self, data: dict, active: list[Entry], session_id: str, has_user_turn: bool, result: ExtractionResult,
                user_texts: list[str] | None = None, forged_texts: list[str] | None = None,
-               assistant_texts: list[str] | None = None, third_party: list[str] | None = None) -> None:
+               assistant_texts: list[str] | None = None, third_party: list[str] | None = None,
+               human_turns: list[Turn] | None = None) -> None:
         """``third_party``: text in this chunk the user did not write (external events, harness-delivered turns).
         When there is any, a claimed user quote too short to judge is not enough for user authority."""
         third_party = [t for t in third_party or [] if t.strip()]
@@ -365,7 +411,8 @@ class Extractor:
             # (transparent-compact, 2610.20116). Only the user may re-make it, in words found in a user turn.
             tomb = self._revoked_match(statement)
             if tomb is not None and (source != "user" or (
-                    user_texts and evidence_supported(str(c.get("evidence", "")), user_texts) is False)):
+                    user_texts and evidence_supported(str(c.get("evidence", "")), user_texts) is False)
+                    or _replayed(str(c.get("evidence", "")), tomb, human_turns or [])):
                 self.store.log_intervention({"kind": "resurrection_blocked", "entry": tomb.id, "statement": statement[:120],
                                              "claimed_source": source, "session_id": session_id})
                 result.resurrection_blocked += 1
