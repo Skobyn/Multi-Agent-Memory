@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, effects, hooklib, selfguard
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -688,7 +688,12 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
                 except Exception as e:  # noqa: BLE001
                     record["behavior_watch_error"] = str(e)[:200]
     store.log_intervention(record)
-    return output
+    try:
+        notes = effects.after_batch(payload, cfg, store) if cfg.get("gate", "effect_check", True) else None
+    except Exception as e:  # noqa: BLE001
+        store.log_intervention({"kind": "effect_check", "session_id": sid, "error": str(e)[:200]})
+        notes = None
+    return _with_notes("post_tool_batch", output, *notes) if notes else output
 
 
 def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
@@ -769,7 +774,9 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
     if agent_note:
         hso = dict(out.get("hookSpecificOutput") or {"hookEventName": hooklib.HOOK_EVENT_NAMES[event]})
         field_name = "permissionDecisionReason" if hso.get("permissionDecision") == "deny" else "additionalContext"
-        hso[field_name] = ((str(hso.get(field_name) or "") + "\n\n") if hso.get(field_name) else "") + agent_note
+        # cut the older text, not the note: a full pin block alone fills the 10000 characters
+        old = str(hso.get(field_name) or "")[:max(0, 10000 - len(agent_note) - 2)]
+        hso[field_name] = (old + "\n\n" if old else "") + agent_note
         hso[field_name] = hso[field_name][:10000]
         out["hookSpecificOutput"] = hso
     if user_note:
@@ -806,7 +813,14 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
         user_note = ((notice + "\n") if notice else "") + f"Epistemic monitor: the agent is writing {target} ({tool})."
     out = _with_notes("pre_tool_use", output, selfguard.advisory_text(target) if target else notice, user_note)
     selfguard.commit(store, state)   # only now: a gate that raised or was killed leaves the notice to the next call
+    if tool == "Bash" and cfg.get("gate", "effect_check", True) \
+            and ((out or {}).get("hookSpecificOutput") or {}).get("permissionDecision") != "deny":
+        try:
+            effects.before_bash(payload, cfg, store)
+        except Exception as e:  # noqa: BLE001 - never let the snapshot cost the gate its answer
+            store.log_intervention({"kind": "effect_check", "session_id": sid, "error": str(e)[:200]})
     return out
+
 
 HANDLERS: dict[str, hooklib.Handler] = {
     "session_start": session_start, "session_end": session_end,

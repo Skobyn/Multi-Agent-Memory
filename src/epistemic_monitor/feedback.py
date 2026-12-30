@@ -64,7 +64,7 @@ def why_report(interventions: list[dict[str, Any]], tool_use_id: str, get_entry)
         later = []
         if e is not None and e.valid_to and e.valid_to > ts:
             later.append({"kind": e.status, "by": e.superseded_by or "", "ts": e.valid_to})
-        sc = (gate.get("scores") or {}).get(eid) or {}
+        sc = (gate.get("scores") or {}).get(eid) or ((gate.get("sweep") or {}).get("joined") or {}).get(eid) or {}
         rows.append({"entry": eid, "flagged": eid in (gate.get("flagged") or []), "p_conflict": sc.get("p_conflict"),
                      "status": e.status if e else "missing", "statement": e.statement if e else "",
                      "source": e.provenance.source if e else "", "session_id": e.provenance.session_id if e else "",

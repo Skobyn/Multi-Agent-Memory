@@ -286,6 +286,8 @@ def ledger(argv: list[str]) -> int:
                 print(f"no gate record with tool_use_id {args.tool_use_id}")
             else:
                 scores = {eid: sc.get("p_conflict") for eid, sc in (rec.get("scores") or {}).items() if isinstance(sc.get("p_conflict"), (int, float))}
+                if set(rec.get("conflicts") or []) & set((rec.get("sweep") or {}).get("joined") or {}):
+                    scores = {}   # the label is about a swept rule; it says nothing about the entries scored beside it
                 types = {}
                 for eid in scores:
                     e = store.get_entry(eid)

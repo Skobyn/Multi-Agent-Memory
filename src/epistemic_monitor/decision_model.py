@@ -81,13 +81,14 @@ class TypeSafeDecisionModel:
         self.bucket, self.max_retries = _TokenBucket(max_rps), max_retries
         self.name = f"typesafe:{model}"
 
-    def ask(self, state: Any, questions: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], int]:
+    def ask(self, state: Any, questions: dict[str, dict[str, Any]], max_retries: int | None = None) -> tuple[dict[str, Any], int]:
         """Raw call: returns (response_json, latency_ms). Retries 429/529 with backoff."""
         body = json.dumps({"model": self.model, "state": state, "questions": questions}).encode()
         headers = {"content-type": "application/json"}
         if self.api_key:
             headers["authorization"] = f"Bearer {self.api_key}"
         attempt, delay = 0, 0.25
+        retries = self.max_retries if max_retries is None else max_retries
         while True:
             if not self.bucket.acquire():
                 raise DecisionModelError("client rate limiter timed out")
@@ -98,7 +99,7 @@ class TypeSafeDecisionModel:
                     data = json.loads(resp.read().decode())
                 return data, int((time.monotonic() - t0) * 1000)
             except urllib.error.HTTPError as e:
-                if e.code in (429, 529) and attempt < self.max_retries:
+                if e.code in (429, 529) and attempt < retries:
                     ra = e.headers.get("retry-after") if e.headers else None
                     time.sleep(float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay)
                     attempt, delay = attempt + 1, delay * 2
@@ -121,6 +122,15 @@ class TypeSafeDecisionModel:
         a = data["answers"]["q"]
         return ScoreResult(float(a["score"]), {str(k): float(v) for k, v in a.get("probabilities", {}).items()},
                            float(a.get("confidence", 0.0)), ms, str(data.get("model", self.model)))
+
+    def nouls(self, instructions: dict[str, str], state: Any, criteria: dict[str, str]) -> dict[str, float]:
+        """Many yes/no questions against one state in one request: ``{key: p_true}``. Never retried: the answer is
+        optional and has a deadline."""
+        crit = {"true": criteria.get("true", ""), "false": criteria.get("false", "")}
+        keys = list(instructions)
+        data, _ = self.ask(state, {f"q{i}": {"type": "noul", "instructions": instructions[k], "criteria": crit}
+                                   for i, k in enumerate(keys)}, max_retries=0)
+        return {k: float(data["answers"][f"q{i}"]["noul"]) for i, k in enumerate(keys)}
 
     def noul_and_score(self, noul_instructions: str, criteria: dict[str, str], score_instructions: str,
                        levels: list[str], state: Any) -> tuple[NoulResult, ScoreResult]:

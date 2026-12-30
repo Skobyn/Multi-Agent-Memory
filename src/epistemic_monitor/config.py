@@ -55,6 +55,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "tools": ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"],
         "candidates_max": 6,
         "authority_reserved_max": 3,          # of those, slots kept for user constraint/process/commitment entries
+        "sweep": True,                        # one extra request asks about the user rules that got no slot
+        "sweep_min_p": 0.9,                   # a swept rule must reach this in the sweep and again on its own
+        "sweep_join_max": 3,
+        "sweep_deny_budget": 3,               # per session, apart from deny_budget; after that swept rules only advise
+        "sweep_max": 60,
         "max_diff_chars": 120000,             # ≈32K tokens, the decision model's per-question default
         "tier2_time_budget_s": 1.5,
         "tier3_time_budget_s": 20,
@@ -68,6 +73,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "subagent_check": True,
         "advisor_slice_turns": 12,
         "history_max": 60,
+        "effect_check": True,                 # report files under a user's path_glob_forbidden that changed during Bash
+        "effect_check_budget_ms": 100,        # over this (or 5000 files) the batch is logged as not checked
         "authority_check": True,              # deny Bash ledger ops with user authority the user's turn did not ask for
     },
     # Premise drift (MemTrace-style validity check): off by default; agent/summary premises only.
