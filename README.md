@@ -84,6 +84,11 @@ fully extracted; after each compaction every ledger entry is checked against the
 literal anchors, then by a Jev yes/no, and whatever the summary dropped is re-injected verbatim; the
 first three tool batches after a compaction are checked for conflicts with the pinned entries.
 
+Before each edit or shell command, the six closest ledger entries are scored one by one, and one extra request asks about
+all your other rules in scope. When you put files off limits ("never edit db/migrations"), the plugin also checks whether
+they changed while a shell command ran, and tells you and the agent. It does not undo the change. Turn these off with
+`gate.sweep` and `gate.effect_check`.
+
 ## Configuration
 
 Layers, each overriding the last: built-in defaults; `config.json` in the plugin directory (copy

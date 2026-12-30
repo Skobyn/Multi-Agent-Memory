@@ -876,3 +876,17 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-30): sweep, effect check
+
+From `docs/RESEARCH-2026-12-30.md` (2612.30095, 2612.39844). **Sweep:** active, in-scope user-authority entries that got no
+Tier 1 slot (process and commitment excluded) are asked about in one batched decision-model request beside Tier 2, within
+`tier2_time_budget_s`. Up to `gate.sweep_join_max` (3) entries at or above `gate.sweep_min_p` (0.9) are asked again alone and
+must reach the same bar, calibrated or not. The rest of the gate decides first; swept conflicts are applied only when it
+did not deny, and use none of its budgets, caps, cooldowns or advisor state. The same change is denied once, up to
+`gate.sweep_deny_budget` (3) per session, then only cited. Swept scores are logged under `sweep`, never under `scores`. A
+failed or late sweep changes nothing. **Effect check:** `effects.py` hashes the files covered by
+user-authority `path_glob_forbidden` entries before the first Bash call of a batch and compares them at PostToolBatch. A
+change is reported to the agent and the user, logged as `effect_check`, and never denied. Over
+`gate.effect_check_budget_ms` (100) or 5,000 files it is logged as `not_checked`. Switches: `gate.sweep`,
+`gate.effect_check`.

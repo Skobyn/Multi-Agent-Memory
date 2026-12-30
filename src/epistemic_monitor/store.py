@@ -389,6 +389,19 @@ class LedgerStore:
             self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
                                (session_id, key, json.dumps(items), now_iso()))
 
+    def claim_state(self, session_id: str, key: str, value: dict[str, Any], same: str) -> bool:
+        """Write a dict unless one with the same ``value[same]`` is already there. One write transaction, so of
+        several parallel hooks the first keeps its value."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT value FROM session_state WHERE session_id=? AND key=?", (session_id, key)).fetchone()
+            held = json.loads(row[0]) if row else None
+            if isinstance(held, dict) and held.get(same) == value[same]:
+                return False
+            self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
+                               (session_id, key, json.dumps(value), now_iso()))
+        return True
+
     def clear_state_if(self, session_id: str, key: str, expected: Any, value: Any = 0) -> None:
         """Compare-and-set: write ``value`` only if the key still holds ``expected`` (a run clears only its own marker)."""
         with self._conn:

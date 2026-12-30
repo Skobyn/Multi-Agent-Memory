@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -103,10 +104,14 @@ class GateResult:
     candidates: list[str] = field(default_factory=list)
     scores: dict[str, dict[str, Any]] = field(default_factory=dict)
     flagged: list[str] = field(default_factory=list)
+    sweep: dict[str, Any] = field(default_factory=dict)   # rules outside the candidate slots; see GatePipeline.sweep
     advisor: dict[str, Any] | None = None
     conflicts: list[str] = field(default_factory=list)
     latency_ms: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+
+    def p_conflict(self, entry_id: str) -> float | None:
+        return (self.scores.get(entry_id) or (self.sweep.get("joined") or {}).get(entry_id) or {}).get("p_conflict")
 
     @property
     def max_p_conflict(self) -> float | None:
@@ -121,7 +126,7 @@ class GateResult:
             "scoped_entries": self.scoped_entries, "cleared": self.cleared, "tier_reached": self.tier_reached,
             "decision": self.decision, "reason": self.reason[:2000], "structural": self.structural,
             "first_mutating_write": self.first_mutating_write, "candidates": self.candidates,
-            "scores": self.scores, "flagged": self.flagged, "advisor": self.advisor, "conflicts": self.conflicts,
+            "scores": self.scores, "flagged": self.flagged, "sweep": self.sweep, "advisor": self.advisor, "conflicts": self.conflicts,
             "max_p_conflict": self.max_p_conflict, "latency_ms": self.latency_ms, "notes": self.notes,
         }
 
@@ -406,6 +411,87 @@ class GatePipeline:
         out["ms"] = int((time.monotonic() - t0) * 1000)
         return out
 
+    def _sweepable(self, entries: list[Entry], res: GateResult, taken: set[str]) -> list[Entry]:
+        """User rules in scope that no slot is left for. Agent entries could only advise; process and commitment
+        entries need the call history, which a sweep does not see, and belong to the advisor."""
+        rest = [e for e in entries if e.user_authority and e.type not in AUTHORIZATION_TYPES and e.id not in taken
+                and entry_in_scope(e, res.change)]
+        return authority_order(rest)[: int(self.g.get("sweep_max", 60))]
+
+    def sweep(self, rest: list[Entry], change: Change) -> dict[str, float]:
+        """One request, one question per rule, over one shared state (arXiv 2612.30095: what retrieval misses, not how
+        memory is structured, is the bottleneck). A hit is only a reason to score that rule on its own."""
+        state = {"decisions": [{"id": e.id, "type": e.type, "statement": e.statement} for e in rest],
+                 "planned_change": self._state_for(rest[0], change)["planned_change"]}
+        return self.dm.nouls({e.id: f"Does the planned change conflict with decision {e.id}: \"{e.statement}\"?" for e in rest},
+                             state, CONFLICT_CRITERIA)
+
+    @staticmethod
+    def _in_time(jobs: list, deadline: float) -> list[Any]:
+        """Run callables side by side and return each result, or the exception (a TimeoutError when late). Daemon
+        threads, not a pool: Python waits for pool threads at exit, and a late answer must not hold the hook."""
+        out: list[Any] = [TimeoutError("timeout")] * len(jobs)
+
+        def work(i: int) -> None:
+            try:
+                out[i] = jobs[i]()
+            except Exception as ex:  # noqa: BLE001
+                out[i] = ex
+        threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(jobs))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        return list(out)
+
+    def _swept_conflicts(self, rest: list[Entry], change: Change, deadline: float) -> tuple[list[str], dict[str, Any]]:
+        """Ids of the left-over rules this change conflicts with, and the log record. A hit is asked again on its own,
+        with the gate's usual question, and must reach the same bar there."""
+        bar, t0 = float(self.g.get("sweep_min_p", 0.9)), time.monotonic()
+        rec: dict[str, Any] = {"swept": len(rest)}
+        ps = self._in_time([lambda: self.sweep(rest, change)], deadline)[0]
+        rec["ms"] = int((time.monotonic() - t0) * 1000)
+        if isinstance(ps, Exception):
+            rec["error"] = (str(ps) or type(ps).__name__)[:200]
+            return [], rec
+        hits = sorted((e for e in rest if float(ps.get(e.id, 0.0)) >= bar), key=lambda e: -float(ps[e.id]))
+        hits = hits[: int(self.g.get("sweep_join_max", 3))]
+        if not hits:
+            return [], rec
+        alone = self._in_time([lambda e=e: self.dm.nouls({"q": CONFLICT_INSTRUCTIONS}, self._state_for(e, change),
+                                                         CONFLICT_CRITERIA)["q"] for e in hits], deadline)
+        rec["ms"] = int((time.monotonic() - t0) * 1000)
+        # not in `scores`: these were picked for being high and would skew calibration
+        rec["joined"] = {e.id: {"sweep_p": round(float(ps[e.id]), 3),
+                                **({"error": (str(p) or type(p).__name__)[:200]} if isinstance(p, Exception)
+                                   else {"p_conflict": round(float(p), 3)})} for e, p in zip(hits, alone)}
+        return [e.id for e, p in zip(hits, alone) if not isinstance(p, Exception) and float(p) >= bar], rec
+
+    def _add_swept(self, res: GateResult, by_id: dict[str, Entry], swept: set[str], session_id: str) -> GateResult:
+        """Act on swept conflicts after the rest of the gate has decided, and only when it did not deny. Nothing here
+        reads or writes the gate's budgets, caps, cooldowns or advisor state, so with a sweep the gate denies
+        everything it would deny without one. No advisor reviews these, so they get a small budget of their own and
+        the same change is stopped only once: a wrong deny costs one retry."""
+        if not swept or res.decision == "deny":
+            return res
+        swept = self._settle(res, by_id, swept, session_id)
+        if not swept:
+            return res
+        trips = [Trip(i, "model", f"conflict probability {res.p_conflict(i)}") for i in sorted(swept)]
+        citation = format_citation(by_id, trips)
+        res.reason = citation + ("\n\n" + res.reason if res.reason else "")
+        res.conflicts = sorted(set(res.conflicts) | swept)
+        res.sweep["conflicts"] = sorted(swept)
+        past = list(self.store.get_state(session_id, "sweep_denies", []) or [])
+        fp = res.change.fingerprint()
+        if not self.g.get("enforce", True) or fp in past or len(past) >= int(self.g.get("sweep_deny_budget", 3)):
+            res.decision = "advisory"
+            res.notes.append("swept rule: advisory (same change stopped before, budget spent, or enforcement off)")
+        else:
+            res.decision = "deny"
+            self.store.set_state(session_id, "sweep_denies", past + [fp])
+        return res
+
     def score(self, candidates: list[Entry], change: Change) -> dict[str, dict[str, Any]]:
         scores: dict[str, dict[str, Any]] = {}
         if not candidates or self.dm is None:
@@ -462,6 +548,17 @@ class GatePipeline:
     # ---- full pipeline
     def evaluate(self, tool: str, tool_input: dict[str, Any], session_id: str, history: list[dict[str, Any]] | None = None,
                  trajectory_slice: str = "", last_advice: str = "") -> GateResult:
+        self._swept: list[Any] = []
+        res = self._evaluate(tool, tool_input, session_id, history, trajectory_slice, last_advice)
+        if self._swept and isinstance(self._swept[0], tuple):
+            ids, res.sweep = self._swept[0]
+            return self._add_swept(res, {e.id: e for e in self.store.active_entries()}, set(ids), session_id)
+        if self._swept:
+            res.sweep = {"error": str(self._swept[0])[:200]}
+        return res
+
+    def _evaluate(self, tool: str, tool_input: dict[str, Any], session_id: str, history: list[dict[str, Any]] | None = None,
+                 trajectory_slice: str = "", last_advice: str = "") -> GateResult:
         history = history or []
         entries = self.store.active_entries()
         t_start = self._t0 = time.monotonic()
@@ -489,7 +586,16 @@ class GatePipeline:
         # Tier 2
         if candidates and self.dm is not None:
             t2 = time.monotonic()
+            taken = tripped | set(res.cleared) | {e.id for e in candidates}
+            rest = self._sweepable(entries, res, taken) if self.g.get("sweep", True) and hasattr(self.dm, "nouls") else []
+            deadline = t2 + float(self.g.get("tier2_time_budget_s", 1.5))
+            side = threading.Thread(target=lambda: self._swept.extend(self._in_time(
+                [lambda: self._swept_conflicts(rest, res.change, deadline)], deadline + 0.05)), daemon=True)
+            if rest:
+                side.start()
             res.scores = self.score(candidates, res.change)
+            if rest:
+                side.join(max(0.0, deadline + 0.1 - time.monotonic()))
             res.latency_ms["tier2"] = int((time.monotonic() - t2) * 1000)
             res.tier_reached = 2
             for e in candidates:
