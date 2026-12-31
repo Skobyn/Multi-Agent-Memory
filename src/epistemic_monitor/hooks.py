@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, hooklib, readguard, selfguard
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -808,9 +808,42 @@ def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     selfguard.commit(store, state)   # only now: a gate that raised or was killed leaves the notice to the next call
     return out
 
+
+READ_DENIES = "read_denies"   # session state: one [agent id, entry id] per denied Read, apart from the gate's budget
+
+
+def pre_read(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
+    """Rules about reading, on the Read tool (readguard.py). Tier 0 only: no model, no gate state."""
+    ti = payload.get("tool_input")
+    path = str(ti.get("file_path") or "") if isinstance(ti, dict) else ""
+    if not path or not cfg.get("gate", "read_check", True):
+        return None
+    hit = readguard.forbidding(store.active_entries(), path, str(cfg.cwd), payload.get("transcript_path"))
+    if not hit:
+        return None
+    sid, agent = _session(payload), str(payload.get("agent_id") or "")
+    text = readguard.reason(hit, path)
+    cap = int(cfg.get("gate", "max_consecutive_denies", 5))
+    denied = [list(x) for x in store.get_state(sid, READ_DENIES, []) or []]
+    due = [e for e in hit if denied.count([agent, e.id]) < cap]
+    decision = "deny" if due and cfg.get("gate", "enforce", True) else "advisory"
+    store.log_intervention({"kind": "read_check", "session_id": sid, "tool_use_id": payload.get("tool_use_id"),
+                            "agent_id": payload.get("agent_id"), "path": path[:300], "entries": [e.id for e in hit],
+                            "decision": decision})
+    if decision == "advisory":
+        return _with_notes("pre_tool_use", hooklib.additional_context("pre_tool_use", text), None,
+                           f"Epistemic monitor: the agent is reading {path} despite {', '.join(e.id for e in hit)}.")
+    for e in due:
+        store.append_state(sid, READ_DENIES, [agent, e.id], 400)
+    if agent:
+        _note_subagent_hit(store, sid, agent, [e.id for e in hit], "deny")
+    return hooklib.deny("pre_tool_use", text)
+
+
 HANDLERS: dict[str, hooklib.Handler] = {
     "session_start": session_start, "session_end": session_end,
     "user_prompt_submit": user_prompt_submit, "pre_tool_use": pre_tool_use,
+    "pre_read": pre_read,
     "post_tool_use": post_tool_use, "post_tool_use_agent": post_tool_use_agent,
     "post_tool_batch": post_tool_batch, "stop": stop,
     "pre_compact": pre_compact, "post_compact": post_compact,

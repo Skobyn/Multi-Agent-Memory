@@ -50,6 +50,9 @@ For each entry give:
   {"kind":"diff_regex_forbidden","pattern":<python regex that must not appear in new code>}
   {"kind":"diff_regex_required","pattern":<regex new files must contain>}
   {"kind":"path_glob_forbidden","glob":<glob that must not be written>}
+  {"kind":"read_glob_forbidden","glob":<glob of files the user said must not be opened, read or looked at; "dir/**" for
+   a directory>} (only for a standing ban on reading itself: not on editing, not because a file is merely outdated, and
+   never for this task only, e.g. "no need to read X for this one", which is not an entry at all)
   {"kind":"path_glob_required_with","glob":<glob of new files>,"requires":<companion path with {stem}>}
   {"kind":"command_regex_forbidden","pattern":<regex a shell command must not match>}
   {"kind":"command_requires_prior","pattern":<regex of a command that needs a prior step, e.g. "git (commit|push)">,
@@ -202,7 +205,7 @@ def evidence_supported(evidence: str, user_texts: list[str], threshold: float = 
 def is_broad_falsifier(f: dict[str, Any]) -> bool:
     """A falsifier that would trip on almost any tool call (``**``, ``.*``, ``.``): too wide for an entry the user
     never stated, since a trip makes the gate's verdict hard."""
-    val = str(f.get("glob") if f.get("kind") == "path_glob_forbidden" else f.get("pattern", ""))
+    val = str(f.get("glob") if f.get("kind") in ("path_glob_forbidden", "read_glob_forbidden") else f.get("pattern", ""))
     if f.get("kind") in ("path_glob_required_with", "command_requires_prior", "shell_check"):
         return False
     return not re.search(r"[A-Za-z0-9_]", val.replace("\\s", "").replace("\\S", "").replace("\\w", "").replace("\\d", ""))
@@ -227,7 +230,7 @@ def validate_falsifiers(raw: Any) -> list[dict[str, Any]]:
                     continue
                 re.compile(pat)
                 out.append({"kind": kind, "pattern": pat})
-            elif kind == "path_glob_forbidden":
+            elif kind in ("path_glob_forbidden", "read_glob_forbidden"):
                 g = str(f.get("glob", ""))
                 if g:
                     fnmatch.translate(g)

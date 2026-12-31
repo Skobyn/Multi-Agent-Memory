@@ -11,7 +11,9 @@
     ],
     "PreToolUse": [
       {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
-       "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}\"/bin/em-hook hook pre_tool_use", "timeout": 25}]}
+       "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}\"/bin/em-hook hook pre_tool_use", "timeout": 25}]},
+      {"matcher": "Read",
+       "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}\"/bin/em-hook hook pre_read", "timeout": 5}]}
     ],
     "PostToolUse": [
       {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",

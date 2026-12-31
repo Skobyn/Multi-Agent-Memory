@@ -107,7 +107,7 @@ in doubt after a propagated change is neither enforced nor discarded until re-ve
 
 Falsifier kinds for v2: `diff_regex_forbidden`, `diff_regex_required`, `path_glob_forbidden`,
 `path_glob_required_with` (e.g. new `src/api/*.py` requires `tests/api/test_*.py`),
-`command_regex_forbidden`, `shell_check` (a command that must exit 0; run only in Tier 3
+`read_glob_forbidden` (Read tool only, 2026-12-31), `command_regex_forbidden`, `shell_check` (a command that must exit 0; run only in Tier 3
 because it is slow). Anything not expressible as one of these is left to Tiers 2–3.
 
 Supersession is an event, not an edit: `{"event":"supersede","old":"D-0042","new":"D-0051",
@@ -876,3 +876,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2026-12-31): rules about reading, and steps run in the same command
+
+From `docs/RESEARCH-2026-12-31.md` (2612.34047). A second `PreToolUse` matcher, `Read`, runs `pre_read`
+(`readguard.py`): user-authority entries with a `read_glob_forbidden` falsifier deny the Read. It is Tier 0 only and
+shares no state with the gate: no `tool_history`, no `deny_budget`. After `gate.max_consecutive_denies` denies per
+entry and agent in a session it allows with a citation and tells the user. The user lifts it for a file by naming that
+file in a later turn that forbids nothing. Grep and Glob are not covered; Bash readers go through the gate as before.
+`gate.read_check` turns it off. It is not secret protection: use `permissions.deny` for that.
+
+`command_requires_prior` is also met when the step runs earlier in the same `&&` chain (`prior_step.py`). The step must
+be the program that runs, with no pipe, `||`, `&` or source write between it and the gated command.
