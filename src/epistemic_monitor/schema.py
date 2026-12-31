@@ -16,6 +16,7 @@ FALSIFIER_KINDS = (
     "diff_regex_required",
     "path_glob_forbidden",
     "path_glob_required_with",
+    "read_glob_forbidden",
     "command_regex_forbidden",
     "command_requires_prior",
     "shell_check",

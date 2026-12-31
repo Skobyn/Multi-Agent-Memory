@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .bash_classifier import WRITES_SOURCE, Classification, classify
+from .prior_step import prior_in_command
 from .schema import Entry
 
 EXTRACTION_INFLIGHT = "extraction_inflight"  # session state: start time of a running prompt extraction, 0 when idle
@@ -178,6 +179,8 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
     for f in entry.falsifiers:
         kind = f.get("kind")
         try:
+            if kind == "command_requires_prior" and change.tool == "Bash" and prior_in_command(f, change.command):
+                continue
             if kind == "diff_regex_forbidden" and change.text and re.search(f["pattern"], change.text, re.MULTILINE):
                 trips.append(Trip(entry.id, kind, f"pattern {f['pattern']!r} found in change"))
             elif kind == "diff_regex_required" and change.tool == "Write" and change.is_new_file \
@@ -217,6 +220,8 @@ def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict
         if f.get("kind") != "command_requires_prior" or change.tool != "Bash":
             continue
         try:
+            if prior_in_command(f, change.command):
+                return True
             if not re.search(f["pattern"], change.command):
                 continue
             window = int(f.get("window", 20))

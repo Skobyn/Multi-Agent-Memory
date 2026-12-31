@@ -20,6 +20,7 @@ HOOK_EVENT_NAMES = {
     "session_end": "SessionEnd",
     "user_prompt_submit": "UserPromptSubmit",
     "pre_tool_use": "PreToolUse",
+    "pre_read": "PreToolUse",
     "post_tool_use": "PostToolUse",
     "post_tool_use_agent": "PostToolUse",
     "post_tool_batch": "PostToolBatch",
