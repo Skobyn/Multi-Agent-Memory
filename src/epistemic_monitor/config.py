@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -126,13 +127,76 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def _load_json_file(path: Path) -> dict:
+def _load_json_file(path: Path, problems: list[str] | None = None) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        data = None
+        why = f"not valid JSON (line {e.lineno})" if isinstance(e, json.JSONDecodeError) else "not readable"
+    else:
+        why = "not a JSON object"
+    if isinstance(data, dict):
+        return data
+    if problems is not None:
+        problems.append(f"{path} is {why}, so none of its settings apply")
+    return {}
+
+
+def _checked(got: dict, want: dict, problems: list[str], at: str = "", source: str = "") -> dict:
+    """``got`` with every value of the wrong type replaced by the one in ``want``, and named in ``problems`` (the key
+    only: the file may come from a repository). One typo used to raise in the gate, and then no rule was enforced."""
+    out = dict(got)
+    for k, d in want.items():
+        v = out.get(k, d)
+        if isinstance(d, dict):
+            if isinstance(v, dict):
+                out[k] = _checked(v, d, problems, f"{at}{k}.", source)
+                if d and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in d.values()):
+                    for extra in set(v) - set(d):   # tau_by_type: {"constraint": ...}
+                        if _number(v[extra]) is None:
+                            problems.append(f"{at}{k}.{str(extra)[:40]}{source} is not a number, so it is ignored")
+                            del out[k][extra]
+                        else:
+                            out[k][extra] = _number(v[extra])
+                continue
+            kind = "an object"
+        elif isinstance(d, bool):
+            if isinstance(v, bool) or (type(v) is int and v in (0, 1)):
+                continue
+            kind = "true or false"
+        elif isinstance(d, (int, float)):
+            n = _number(v)
+            if n is not None:
+                out[k] = n
+                continue
+            kind = "a number"
+        elif isinstance(v, type(d)):
+            continue
+        elif isinstance(d, str) and _number(v) is not None:   # EPISTEMIC_ADVISOR_MODEL=5 arrives as a number
+            out[k] = str(v)
+            continue
+        else:
+            kind = "a list" if isinstance(d, list) else "text"
+        out[k] = copy.deepcopy(d)
+        shown = "the defaults are" if isinstance(d, dict) else f"{json.dumps(d)} is"
+        problems.append(f"{at}{k}{source} is not {kind}, so {shown} used")
+    return out
+
+
+def _number(v: Any) -> int | float | None:
+    """A finite number, or a string that holds one (``"60"`` has always worked)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        n = float(v)
+        if not math.isfinite(n):
+            return None
+        return v if not isinstance(v, str) else (int(v) if re.fullmatch(r"\s*[+-]?\d+\s*", v) else n)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _coerce(value: str) -> Any:
@@ -174,6 +238,7 @@ class Config:
     # the merged file layers without environment overrides: what selfguard fingerprints, so parallel sessions with
     # different EPISTEMIC_* env do not report a change to each other on every call (review 2026-11-19)
     file_values: dict[str, Any] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)   # settings that could not be used; hooklib.run tells the user
 
     # ---- paths (DESIGN.md §2) ----
     @property
@@ -187,6 +252,10 @@ class Config:
     @property
     def interventions_path(self) -> Path:
         return self.data_dir / "interventions.jsonl"
+
+    @property
+    def repair_notice_path(self) -> Path:
+        return self.data_dir / "repaired.txt"
 
     @property
     def pinned_path(self) -> Path:
@@ -229,11 +298,12 @@ def load_config(cwd: str | os.PathLike[str] | None = None,
     data_dir = data_dir_for(cwd_path) if environ is None else (
         Path(env[_ENV_PREFIX + "DATA_DIR"]).expanduser() if _ENV_PREFIX + "DATA_DIR" in env
         else claude_config_dir() / "projects" / project_slug(cwd_path) / "epistemic")
+    problems: list[str] = []
     values = copy.deepcopy(DEFAULTS)
-    values = _deep_merge(values, _load_json_file(plugin_root(env) / "config.json"))
-    values = _deep_merge(values, _load_json_file(_claude_config_dir(env) / "epistemic.json"))
-    values = _deep_merge(values, _load_json_file(cwd_path / ".claude" / "epistemic.json"))
-    values = _deep_merge(values, _load_json_file(data_dir / "config.json"))
+    for path in (plugin_root(env) / "config.json", _claude_config_dir(env) / "epistemic.json",
+                 cwd_path / ".claude" / "epistemic.json", data_dir / "config.json"):
+        # layer by layer, so a bad value falls back to the layer below it and not past it
+        values = _checked(_deep_merge(values, _load_json_file(path, problems)), values, problems, source=f" in {path}")
     file_values = copy.deepcopy(values)
-    values = _deep_merge(values, _env_overrides(env))
-    return Config(values=values, cwd=cwd_path, data_dir=data_dir, file_values=file_values)
+    values = _checked(_deep_merge(values, _env_overrides(env)), values, problems, source=" in the EPISTEMIC_* environment")
+    return Config(values=values, cwd=cwd_path, data_dir=data_dir, file_values=file_values, problems=problems)

@@ -138,8 +138,13 @@ def ledger(argv: list[str]) -> int:
     s_cal = sub.add_parser("calibrate"); s_cal.add_argument("--max-false-deny", type=float, default=0.02)
     s_cal.add_argument("--alpha", type=float, default=0.05); s_cal.add_argument("--min-labels", type=int, default=12)
     args = p.parse_args(argv or ["list"])
+    if args.cmd == "doctor":   # before the store is opened: it has to be able to say why that fails
+        from .doctor import main as doctor_main
+        return doctor_main([])
     cfg = load_config()
     store = LedgerStore(cfg)
+    for problem in cfg.problems + store.problems:
+        sys.stderr.write(f"Epistemic monitor: {problem}\n")
     try:
         if args.cmd == "list":
             entries = store.entries(None) if args.all else store.active_entries()
@@ -239,9 +244,6 @@ def ledger(argv: list[str]) -> int:
             if cov and cov["missing"]:
                 print(json.dumps(cov, indent=2))
                 return 1
-        elif args.cmd == "doctor":
-            from .doctor import main as doctor_main
-            return doctor_main([])
         elif args.cmd == "feedback":
             from .calibration import read_labels
             from .feedback import feedback_report

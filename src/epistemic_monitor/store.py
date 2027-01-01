@@ -7,8 +7,11 @@ or audit decision goes to ``interventions.jsonl``.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import os
+import shutil
 import sqlite3
 import struct
 from pathlib import Path
@@ -40,12 +43,93 @@ class LedgerStore:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.dirty = False  # set when this process records a ledger event (see hooklib.run)
+        self.problems: list[str] = []   # what this process could not write; hooklib.run tells the user
+        self._busy = False
+        self.skipped_events = 0
         config.ensure_dirs()
-        self._conn = sqlite3.connect(str(config.index_path))
+        try:
+            self._open()
+        except sqlite3.DatabaseError as e:
+            # OperationalError is a lock, a full disk or a permission: the file may be fine, so leave it alone
+            if isinstance(e, sqlite3.OperationalError) or not config.ledger_path.exists():
+                raise
+            self._conn.close()
+            self._heal_file(e)
+        bad = self._unreadable_rows()
+        if bad:
+            self._heal_rows(bad)
+
+    def _open(self) -> None:
+        self._conn = sqlite3.connect(str(self.config.index_path))
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._create_tables()
-        if self.count_entries() == 0 and config.ledger_path.exists():
+        if self.count_entries() == 0 and self.config.ledger_path.exists():
             self.rebuild_from_events()
+        self._conn.execute("SELECT count(json) FROM entries").fetchone()   # reads every page that holds an entry
+
+    # ------------------------------------------------------------------ repair (docs/RESEARCH-2027-01-01.md, idea A)
+    def _heal_file(self, err: Exception) -> None:
+        """index.db is not a readable database. It is only a projection, and without it every hook fails and the gate
+        allows everything, so build a new one from ledger.jsonl and swap it in. One process does it; the others wait."""
+        path = self.config.index_path
+        with open(self.config.data_dir / "heal.lock", "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)   # released when the file closes
+            try:
+                self._open()   # another process repaired it while this one waited
+                return
+            except sqlite3.OperationalError:
+                raise
+            except sqlite3.DatabaseError:
+                self._conn.close()
+            tmp = path.with_name(f"{path.name}.rebuild")
+            tmp.unlink(missing_ok=True)
+            self._conn = sqlite3.connect(str(tmp))
+            self._create_tables()
+            self.rebuild_from_events()
+            n = self.count_entries()
+            self._conn.close()
+            shutil.copy2(path, path.with_name(f"{path.name}.corrupt"))
+            for suffix in ("-wal", "-shm"):   # they belong to the old file
+                path.with_name(path.name + suffix).unlink(missing_ok=True)
+            os.replace(tmp, path)
+            self._open()
+        self._healed(f"its index (index.db) was unreadable ({str(err)[:80]}) and was rebuilt from ledger.jsonl: {n} "
+                     f"entries{self._skipped_text()}. The damaged file is kept as index.db.corrupt. What ran earlier in open "
+                     "sessions was forgotten, so a \"run X first\" rule may ask for X once more")
+
+    def _unreadable_rows(self) -> list[str]:
+        bad = []
+        for id_, raw in self._conn.execute("SELECT id, json FROM entries").fetchall():
+            try:
+                Entry.from_dict(json.loads(raw))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                bad.append(id_)
+        return bad
+
+    def _heal_rows(self, bad: list[str]) -> None:
+        """One unreadable row fails every read of the ledger. Replay the log, but only if it still holds those
+        entries: with a lost or cut ledger.jsonl the index is the only copy of the rest."""
+        known = {ev["entry"].get("id") for ev in self.iter_events()
+                 if ev.get("event") == "entry_add" and isinstance(ev.get("entry"), dict)}
+        have = {r[0] for r in self._conn.execute("SELECT id FROM entries").fetchall()}
+        if not have <= known:
+            raise ValueError(f"unreadable rows in index.db ({', '.join(bad[:5])}), and ledger.jsonl does not hold every entry")
+        self.rebuild_from_events()
+        self._healed(f"{len(bad)} unreadable row(s) in its index ({', '.join(bad[:5])}) were rebuilt from "
+                     f"ledger.jsonl{self._skipped_text()}")
+
+    def _skipped_text(self) -> str:
+        return (f"; {self.skipped_events} unreadable line(s) in it were skipped, so check `/ledger list`"
+                if self.skipped_events else "")
+
+    def _healed(self, text: str) -> None:
+        # A background worker may be the one that repairs, and it has nobody to tell: leave the news for the next hook.
+        self.log_intervention({"kind": "index_rebuilt", "detail": text})
+        try:
+            with open(self.config.repair_notice_path, "a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except OSError:
+            self.problems.append(text)
 
     # ------------------------------------------------------------------ schema
     def _create_tables(self) -> None:
@@ -84,15 +168,20 @@ class LedgerStore:
         if not self.config.ledger_path.exists():
             return []
         out: list[dict[str, Any]] = []
-        with open(self.config.ledger_path, encoding="utf-8") as fh:
+        self.skipped_events = 0
+        with open(self.config.ledger_path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    ev = json.loads(line)
                 except ValueError:
-                    continue
+                    ev = None
+                if isinstance(ev, dict):
+                    out.append(ev)
+                else:
+                    self.skipped_events += 1
         return out
 
     def rebuild_from_events(self) -> int:
@@ -103,8 +192,11 @@ class LedgerStore:
             self._conn.execute("DELETE FROM counters")
         n = 0
         for ev in self.iter_events():
-            self._apply_event(ev, record=False)
-            n += 1
+            try:
+                self._apply_event(ev, record=False)
+                n += 1
+            except (ValueError, KeyError, TypeError, AttributeError):   # one malformed event must not lose the rest
+                self.skipped_events += 1
         return n
 
     def _apply_event(self, ev: dict[str, Any], record: bool = True) -> None:
@@ -374,13 +466,29 @@ class LedgerStore:
         row = self._conn.execute("SELECT value FROM session_state WHERE session_id=? AND key=?", (session_id, key)).fetchone()
         return json.loads(row[0]) if row else default
 
+    def _best_effort(self, write) -> None:
+        """Session state is bookkeeping: a locked index or a full disk must not cost the hook the decision it has
+        already made. After one failure the rest are skipped, because each would wait out the 5 s lock timeout."""
+        if self._busy:
+            return
+        try:
+            write()
+        except sqlite3.OperationalError as e:
+            self._busy = True
+            self.problems.append(f"its index cannot be written ({str(e)[:80]}), so denies and earlier steps are not being counted")
+
     def set_state(self, session_id: str, key: str, value: Any) -> None:
-        with self._conn:
-            self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
-                               (session_id, key, json.dumps(value), now_iso()))
+        def write() -> None:
+            with self._conn:
+                self._conn.execute("INSERT OR REPLACE INTO session_state (session_id, key, value, updated_at) VALUES (?,?,?,?)",
+                                   (session_id, key, json.dumps(value), now_iso()))
+        self._best_effort(write)
 
     def append_state(self, session_id: str, key: str, item: Any, cap: int) -> None:
         """Append to a list-valued state key in one write transaction, keeping the newest ``cap`` items."""
+        self._best_effort(lambda: self._append_state(session_id, key, item, cap))
+
+    def _append_state(self, session_id: str, key: str, item: Any, cap: int) -> None:
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute("SELECT value FROM session_state WHERE session_id=? AND key=?", (session_id, key)).fetchone()
@@ -409,8 +517,13 @@ class LedgerStore:
     # ------------------------------------------------------------------ interventions
     def log_intervention(self, record: dict[str, Any]) -> None:
         record = {"ts": now_iso(), **record}
-        with open(self.config.interventions_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        try:
+            with open(self.config.interventions_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as e:   # a log line that cannot be written must not undo a deny
+            text = f"its log cannot be written ({e.strerror or type(e).__name__})"
+            if text not in self.problems:
+                self.problems.append(text)
 
     def recent_interventions(self, n: int = 50) -> list[dict[str, Any]]:
         p = self.config.interventions_path

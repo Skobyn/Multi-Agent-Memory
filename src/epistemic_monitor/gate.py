@@ -202,7 +202,7 @@ def evaluate_falsifiers(entry: Entry, change: Change, cwd: str, history: list[di
                     trips.append(Trip(entry.id, kind, f"command matches {f['pattern']!r} but nothing matching "
                                                       f"{f['prior_pattern']!r} ran in the last {window} tool calls"))
             # shell_check is Tier 3 only (slow); never evaluated here.
-        except (re.error, KeyError) as e:
+        except (re.error, KeyError, TypeError, ValueError, AttributeError) as e:
             trips.append(Trip(entry.id, "falsifier_error", f"{kind}: {e}"))
     return trips
 
@@ -223,7 +223,7 @@ def satisfied_process_falsifier(entry: Entry, change: Change, history: list[dict
             recent = [h for h in history[-window:] if h.get("tool") == "Bash" and h.get("decision") != "deny"]
             if any(re.search(f["prior_pattern"], str(h.get("command", ""))) for h in recent):
                 return True
-        except (re.error, KeyError):
+        except (re.error, KeyError, TypeError, ValueError, AttributeError):
             continue
     return False
 

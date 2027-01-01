@@ -269,7 +269,7 @@ def test_handler_errors_never_fail_the_session(cfg):
         raise RuntimeError("kaboom")
     out = io.StringIO()
     assert hooklib.run("stop", boom, payload={"session_id": "s1", "cwd": str(cfg.cwd)}, stdout=out) == 0
-    assert out.getvalue() == ""
+    assert set(json.loads(out.getvalue())) == {"systemMessage"}   # the user is told; nothing is blocked
     assert _logged(cfg, "hook")[-1]["ok"] is False
 
 

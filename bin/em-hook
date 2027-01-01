@@ -13,7 +13,20 @@ import sys
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
 
-from epistemic_monitor.cli import main  # noqa: E402
+try:
+    from epistemic_monitor.cli import main  # noqa: E402
+except Exception as e:  # noqa: BLE001 - a hook that cannot load lets every call through, so the user must hear it
+    if sys.argv[1:2] != ["hook"]:
+        raise
+    import json
+    sys.stderr.write("epistemic-monitor: %s: %s\n" % (type(e).__name__, e))
+    if sys.argv[2:3] and sys.argv[2] in ("session_start", "pre_tool_use"):
+        why = "%s: %s" % (type(e).__name__, str(e)[:200])
+        if sys.version_info < (3, 10):
+            why = "it needs Python 3.10 or later and python3 is %d.%d" % sys.version_info[:2]
+        print(json.dumps({"systemMessage": "Epistemic monitor: the plugin cannot start, so nothing is checked against "
+                                           "your rules (%s). Plugin folder: %s" % (why, _ROOT)}))
+    sys.exit(0)
 
 if __name__ == "__main__":
     sys.exit(main())

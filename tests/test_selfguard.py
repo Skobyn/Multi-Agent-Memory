@@ -142,6 +142,7 @@ def test_notice_survives_a_failed_gate(cfg, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("gate failed")
     monkeypatch.setattr(hooks, "_pre_tool_use", boom)
-    assert not (_run("pre_tool_use", call, cfg) or {}).get("systemMessage")
+    said = _run("pre_tool_use", call, cfg)["systemMessage"]
+    assert "was not checked" in said and "gate.enforce" not in said
     monkeypatch.setattr(hooks, "_pre_tool_use", real)
     assert "gate.enforce" in _run("pre_tool_use", call, cfg)["systemMessage"]

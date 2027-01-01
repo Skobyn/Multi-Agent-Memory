@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, hooklib, mirror, selfguard
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -275,22 +275,19 @@ def write_status(cfg: Config, session_id: str = "") -> dict[str, Any]:
     return status
 
 
-def _mirror_memory_md(cfg: Config, pinned: str, max_lines: int = 40) -> None:
-    """Maintain a bounded section in Claude Code's auto-memory index so the ledger
-    survives even if hooks are disabled. Never creates MEMORY.md on its own."""
+def _mirror_memory_md(cfg: Config, pinned: str | None, store: LedgerStore | None = None) -> None:
+    """Maintain a bounded section in Claude Code's auto-memory index so the ledger survives even if hooks are
+    disabled (``pinned=None`` removes it). Never creates MEMORY.md on its own, and never fails its caller: a file
+    that cannot be read as UTF-8 is left exactly as it is."""
     path = cfg.memory_md_path
-    if not path.exists():
-        return
-    start, end = "<!-- epistemic-monitor:start -->", "<!-- epistemic-monitor:end -->"
-    block = "\n".join([start, *pinned.splitlines()[:max_lines], end])
-    old = path.read_text(encoding="utf-8")
-    if start in old and end in old:
-        pre, rest = old.split(start, 1)
-        _, post = rest.split(end, 1)
-        text = pre + block + post
-    else:
-        text = old.rstrip() + "\n\n" + block + "\n"
-    _write_if_changed(path, text, old)
+    try:
+        if not path.exists():
+            return
+        old = path.read_bytes().decode("utf-8")   # not read_text: it would turn CRLF into LF
+        _write_if_changed(path, mirror.update(old, pinned), old)
+    except (OSError, ValueError) as e:
+        if store is not None:
+            store.log_intervention({"kind": "mirror_skipped", "file": str(path), "error": f"{type(e).__name__}: {str(e)[:160]}"})
 
 
 def _write_if_changed(path: Path, text: str, old: str | None = None) -> bool:
@@ -306,7 +303,7 @@ def _write_if_changed(path: Path, text: str, old: str | None = None) -> bool:
     target = Path(os.path.realpath(path))  # keep a symlinked MEMORY.md a symlink
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline="")
         if target.exists():
             shutil.copymode(target, tmp)
         os.replace(tmp, target)
@@ -338,8 +335,8 @@ def write_pinned(cfg: Config, store: LedgerStore, dropped: set[str] | None = Non
         store.log_intervention({"kind": "pin_truncated", "omitted": omitted, "active_entries": len(active)})
     _write_if_changed(cfg.pinned_path, pinned)
     store.dirty = False
-    if cfg.get("pinning", "mirror_memory_md", True):
-        _mirror_memory_md(cfg, pinned)
+    # switched off, the block is taken out: a copy that is no longer refreshed still reads as binding
+    _mirror_memory_md(cfg, pinned if cfg.get("pinning", "mirror_memory_md", True) else None, store)
     return pinned
 
 
