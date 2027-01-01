@@ -1,5 +1,6 @@
 """A broken monitor repairs itself or says so (docs/RESEARCH-2027-01-01.md, idea A). Every hook fails open, so before
 this a damaged index or a typo in the config switched enforcement off and nobody was told."""
+import fcntl
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import pytest
 from epistemic_monitor import hooks
 from epistemic_monitor.config import load_config
 from epistemic_monitor.hooklib import run
+from epistemic_monitor.schema import Entry
 from epistemic_monitor.store import LedgerStore
 from helpers import ROOT, make_entry
 
@@ -223,9 +225,11 @@ def test_good_rows_are_not_wiped_when_the_log_cannot_replace_them(ruled, ledger)
     add(ruled, 1)
     sql(ruled, "UPDATE entries SET json='{bad' WHERE id='D-0001'")
     ruled.ledger_path.unlink() if ledger is None else ruled.ledger_path.write_bytes(ledger)
-    assert "was not checked" in hook("pre_tool_use", write(ruled))["systemMessage"]
+    out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and "no longer enforced: D-0001" in out["systemMessage"]
+    add(ruled, 1)   # does not reuse the id of the row that was set aside
     db = sqlite3.connect(ruled.index_path)
-    assert db.execute("SELECT count(*) FROM entries").fetchone()[0] == 2
+    assert db.execute("SELECT count(*) FROM entries").fetchone()[0] == 3
     db.close()
 
 
@@ -235,6 +239,61 @@ def test_entries_only_the_damaged_file_holds_are_carried_over(ruled):
     smash(ruled, "session_state")
     out = hook("pre_tool_use", write(ruled))
     assert denied(out) and "1 of them found only in the damaged file" in out["systemMessage"]
+
+
+@pytest.mark.parametrize("how", ["no log", "cannot write"])
+def test_an_index_that_cannot_be_rebuilt_is_used_as_far_as_it_reads(ruled, how):
+    hook("pre_tool_use", write(ruled, path="ok.py"))
+    smash(ruled, "counters")
+    if how == "no log":
+        ruled.ledger_path.unlink()
+    else:
+        (ruled.data_dir / "index.db.rebuild").mkdir()
+    out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and "could not be rebuilt" in out["systemMessage"]
+
+
+@pytest.mark.parametrize("line", ["entry_add", "status"])
+def test_file_repair_does_not_revive_a_retired_rule(ruled, line):
+    s = LedgerStore(ruled)
+    s.retire("C-0001", "done", by="user")
+    s.close()
+    raw = ruled.ledger_path.read_text().splitlines()
+    ruled.ledger_path.write_text("\n".join(x[:30] if f'"event": "{line}"' in x else x for x in raw) + "\n")
+    if line == "entry_add":   # an index older than the log
+        sql(ruled, "UPDATE entries SET status='active', json=replace(json, '\"retired\"', '\"active\"')")
+    smash(ruled, "counters")
+    out = hook("pre_tool_use", write(ruled))
+    assert not denied(out) and "rebuilt" in out["systemMessage"]
+
+
+def test_a_held_lock_does_not_outlast_the_hook(ruled):
+    hook("pre_tool_use", write(ruled, path="ok.py"))
+    smash(ruled, "counters")
+    t0 = time.monotonic()
+    with open(ruled.data_dir / "heal.lock", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+        out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and time.monotonic() - t0 < 5
+
+
+def test_two_processes_handed_the_same_id_keep_both_rules(ruled):
+    a, b = LedgerStore(ruled), LedgerStore(ruled)
+    first, second = (Entry(id="C-0002", type="constraint", statement=x) for x in ("Never edit a.py.", "Never edit b.py."))
+    a.add_entry(first)
+    b.add_entry(second)
+    assert first.id == "C-0002" and second.id == "C-0003" and len(a.active_entries()) == 3
+    a.close()
+    b.close()
+
+
+def test_a_malformed_event_or_id_does_not_stop_the_repair(ruled):
+    with open(ruled.ledger_path, "a") as fh:
+        fh.write('{"event": "entry_add", "entry": {"id": "D-0009", "type": "decision", "statement": ["a"]}}\n')
+    sql(ruled, "UPDATE entries SET id=X'FF00', json='{bad'")
+    assert denied(hook("pre_tool_use", write(ruled)))
+    garble(ruled)
+    assert denied(hook("pre_tool_use", write(ruled)))
 
 
 def test_row_repair_touches_only_the_bad_row(ruled):

@@ -151,3 +151,13 @@ def test_notes_in_or_quoting_a_block_survive(cfg, store, md, text):
     out = _write(cfg, store, md, text)
     assert all(n in out for n in NOTES) and out.count("Use library number 2") == 1
     assert "Use X." not in out
+
+
+def test_a_fence_around_the_block_does_not_make_it_permanent(cfg, store, md):
+    md.write_text("```\nNOTE-A, a fence the user never closed\n")
+    e = make_entry(store, statement="Use PostgreSQL.")
+    hooks.write_pinned(cfg, store)
+    md.write_text(md.read_text() + "\n```\nNOTE-B\n```\n")
+    store.supersede(e.id, None, "moved", by="user")
+    hooks.write_pinned(cfg, store)
+    assert "PostgreSQL" not in md.read_text() and "NOTE-A" in md.read_text() and "NOTE-B" in md.read_text()

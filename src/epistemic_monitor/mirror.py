@@ -32,7 +32,8 @@ def _key(line: str) -> str:
 
 
 def _fenced(lines: list[str]) -> set[int]:
-    """Lines inside a closed Markdown code fence: a block quoted there is the user's example, not ours."""
+    """Lines inside a closed Markdown code fence that opens with our marker or heading: the user's example, not ours.
+    Any other fence does not count, or an unclosed one above the block would hide the block from us for good."""
     out: set[int] = set()
     open_at, mark = None, ""
     for i, line in enumerate(lines):
@@ -41,7 +42,9 @@ def _fenced(lines: list[str]) -> set[int]:
             if m:
                 open_at, mark = i, m.group(1)
         elif m and m.group(1).startswith(mark) and not m.group(2).strip():
-            out.update(range(open_at, i + 1))
+            first = next((_key(ln) for ln in lines[open_at + 1:i] if _key(ln)), "")
+            if first in (START, _HEADING):
+                out.update(range(open_at, i + 1))
             open_at = None
     return out
 

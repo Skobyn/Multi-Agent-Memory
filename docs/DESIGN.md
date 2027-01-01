@@ -876,3 +876,15 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2027-01-01): a broken monitor, the MEMORY.md block
+
+From `docs/RESEARCH-2027-01-01.md` (2612.20681, 2612.45476). Hooks still fail open, but not silently. `LedgerStore` runs
+`quick_check` when it opens. A damaged `index.db` is rebuilt from `ledger.jsonl` beside the old file and swapped in; an
+unreadable row is replaced from a replay in memory. `OperationalError` (lock, full disk) never triggers a repair. A replay is
+one transaction. `heal.lock` is held shared while an event is written and exclusive during a repair or while an entry gets its id; waits are bounded. Session state and the
+intervention log are best effort, so a failed write cannot undo a decision. `config._checked` replaces a value of the wrong type
+with the one from the layer below. `hooklib._problem_notice` tells the user, never the agent, once per session and cause
+(`problems_told.json`, because `index.db` may be what is broken). `onFailure: "block"` stays unset: it would lock the
+agent out of Edit, Write and Bash whenever the plugin cannot start. `mirror.py` owns the block in `MEMORY.md`: it removes only
+lines in the monitor's own format, and keeps the whole file within 140 lines and 18,000 bytes.

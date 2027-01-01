@@ -12,6 +12,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -23,7 +24,9 @@ from .config import Config
 from .schema import Entry, TYPE_PREFIX, has_negation, now_iso
 
 
-_BAD_ENTRY = (ValueError, KeyError, TypeError, AttributeError)   # what a malformed entry or event raises
+_BAD_ENTRY = (ValueError, KeyError, TypeError, AttributeError, sqlite3.ProgrammingError, sqlite3.InterfaceError)   # what a malformed entry or event raises
+
+_ID = re.compile(r"^[DCPKR]-\d{4,}$")
 
 
 def _pack(vec: list[float]) -> bytes:
@@ -56,31 +59,49 @@ class LedgerStore:
             self._open()
         except sqlite3.DatabaseError as e:
             # OperationalError is a lock, a full disk or a permission: the file may be fine, so leave it alone
-            if isinstance(e, sqlite3.OperationalError) or not config.ledger_path.exists():
+            if isinstance(e, sqlite3.OperationalError):
                 raise
             self._conn.close()
-            self._heal_file(e)
+            try:
+                if not config.ledger_path.exists():
+                    raise FileNotFoundError("there is no ledger.jsonl to rebuild it from")
+                self._heal_file(e)
+            except (OSError, ValueError, sqlite3.Error) as failed:
+                # the damage may not touch the rules: a partly damaged index that still reads beats none
+                self._open(check=False)
+                self.active_entries()
+                self.problems.append(f"its index (index.db) is damaged and could not be rebuilt ({str(failed)[:120]}); "
+                                     "the rules that can still be read are enforced")
         if self._unreadable_rows():
             self._heal_rows()
 
-    def _open(self) -> None:
+    def _open(self, check: bool = True) -> None:
         self._conn = sqlite3.connect(str(self.config.index_path))
         self._inode = os.stat(self.config.index_path).st_ino
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._create_tables()
         if self.count_entries() == 0 and self.config.ledger_path.exists():
             self.rebuild_from_events()
-        verdict = self._conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+        verdict = self._conn.execute("PRAGMA quick_check(1)").fetchone()[0] if check else "ok"
         if verdict != "ok":
             raise sqlite3.DatabaseError(verdict)
 
     # ------------------------------------------------------------------ repair (docs/RESEARCH-2027-01-01.md, idea A)
     @contextlib.contextmanager
-    def _ledger_lock(self, exclusive: bool = False):
+    def _ledger_lock(self, exclusive: bool = False, wait_s: float = 3.0):
         """Shared while an event is written to the log and then the index, exclusive during a repair: otherwise a rule
         recorded meanwhile goes to the log too late for the replay and to an index file that was just replaced."""
+        # bounded: a hook is killed at its time limit, and a killed hook allows the call
+        deadline = time.monotonic() + wait_s
         with open(self.config.data_dir / "heal.lock", "a+") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)   # released on close
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)   # released on close
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("another process is holding the ledger") from None
+                    time.sleep(0.02)
             yield
 
     def _heal_file(self, err: Exception) -> None:
@@ -95,19 +116,24 @@ class LedgerStore:
                 raise
             except sqlite3.DatabaseError:
                 self._conn.close()
-            saved = self._salvage()
+            saved, revoked = self._salvage(), self._revoked_in_log()
             tmp = path.with_name(f"{path.name}.rebuild")
             tmp.unlink(missing_ok=True)
             self._conn = sqlite3.connect(str(tmp))
             self._create_tables()
             self.rebuild_from_events()
             extra = 0
-            for entry, blob in saved:
-                if self.get_entry(entry.id) is None:   # the log wins wherever it has the entry
-                    self._upsert(entry)
-                    extra += 1
-                if blob:
-                    with self._conn:
+            with self._conn:   # one transaction: a commit per entry took longer than SessionStart may run
+                self._conn.execute("BEGIN")
+                for entry, blob in saved:
+                    now = self.get_entry(entry.id)
+                    if now is None:   # the line that added it is lost; a later revocation may not be
+                        entry.status = revoked.get(entry.id, entry.status)
+                        self._upsert(entry)
+                        extra += 1
+                    elif self.skipped_events and now.status == "active" and entry.status != "active":
+                        self._upsert(entry)   # its revocation is among the unreadable lines
+                    if blob:
                         self._conn.execute("UPDATE entries SET embedding=? WHERE id=?", (blob, entry.id))
             n = self.count_entries()
             self._conn.close()
@@ -124,6 +150,16 @@ class LedgerStore:
                      f"{n} entries" + (f", {extra} of them found only in the damaged file" if extra else "")
                      + self._skipped_text() + f". The damaged file is kept as {kept}. What ran earlier in open sessions was "
                      "forgotten, so a \"run X first\" rule may ask for X once more")
+
+    def _revoked_in_log(self) -> dict[str, str]:
+        """Ids whose last status event in ledger.jsonl took them out of force, with that status."""
+        out: dict[str, str] = {}
+        for ev in self.iter_events():
+            if ev.get("event") == "supersede":
+                out[str(ev.get("old"))] = "superseded"
+            elif ev.get("event") == "status":
+                out[str(ev.get("id"))] = str(ev.get("status"))
+        return {k: v for k, v in out.items() if v in ("superseded", "retired")}
 
     def _salvage(self) -> list[tuple[Entry, bytes | None]]:
         """Entries (with embeddings, which the log does not hold) that can still be read from the damaged index."""
@@ -147,7 +183,8 @@ class LedgerStore:
     def _unreadable_rows(self) -> list[tuple[int, str]]:
         """(rowid, id) of rows that do not parse. Read as bytes: SQLite itself refuses text that is not UTF-8."""
         bad = []
-        for rowid, id_, raw in self._conn.execute("SELECT rowid, CAST(id AS BLOB), CAST(json AS BLOB) FROM entries").fetchall():
+        for rowid, id_, raw in self._conn.execute("SELECT rowid, CAST(id AS BLOB), CAST(json AS BLOB) FROM entries "
+                                                 "WHERE status<>'unreadable'").fetchall():
             try:
                 Entry.from_dict(json.loads(raw))
             except _BAD_ENTRY:
@@ -169,16 +206,28 @@ class LedgerStore:
             finally:
                 self._conn.close()
                 self._conn = live
-            lost = [i for _, i in bad if i not in replayed]
-            if lost:
-                raise ValueError(f"unreadable entries in index.db that ledger.jsonl does not hold: {', '.join(lost[:5])}")
+            lost = [i for _, i in bad if i not in replayed and _ID.match(i)]
             with self._conn:
                 for rowid, id_ in bad:
-                    e = replayed[id_]
-                    self._conn.execute("UPDATE entries SET type=?, status=?, json=?, updated_at=? WHERE rowid=?",
-                                       (e.type, e.status, json.dumps(e.to_dict(), ensure_ascii=False), now_iso(), rowid))
-        self._healed(f"{len(bad)} unreadable entr{'y' if len(bad) == 1 else 'ies'} in its index "
-                     f"({', '.join(i for _, i in bad[:5])}) rebuilt from ledger.jsonl{self._skipped_text()}")
+                    if id_ in lost:   # nothing to rebuild it from: set it aside, so the other rules stay in force
+                        self._conn.execute("UPDATE entries SET status='unreadable' WHERE rowid=?", (rowid,))
+                        continue
+                    row = self._conn.execute("SELECT embedding FROM entries WHERE rowid=?", (rowid,)).fetchone()
+                    self._conn.execute("DELETE FROM entries WHERE rowid=?", (rowid,))
+                    if id_ in replayed:
+                        e = replayed[id_]
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO entries (id, type, status, json, embedding, updated_at) VALUES (?,?,?,?,?,?)",
+                            (e.id, e.type, e.status, json.dumps(e.to_dict(), ensure_ascii=False), row[0], now_iso()))
+                have = {r[0] for r in self._conn.execute("SELECT id FROM entries").fetchall()}
+                for id_, e in replayed.items():   # a row whose id was damaged too
+                    if id_ not in have:
+                        self._upsert(e)
+        fixed = [i for _, i in bad if i not in lost]
+        said = [f"unreadable entries in its index were rebuilt from ledger.jsonl ({', '.join(fixed[:5])}){self._skipped_text()}"] if fixed else []
+        if lost:
+            said.append(f"these entries are unreadable, ledger.jsonl does not hold them, and they are no longer enforced: {', '.join(lost[:5])}")
+        self._healed("; ".join(said))
 
     def _skipped_text(self) -> str:
         return (f"; {self.skipped_events} unreadable line(s) in it were skipped, so check `/ledger list`"
@@ -267,15 +316,24 @@ class LedgerStore:
 
     def _apply_event(self, ev: dict[str, Any], record: bool = True) -> None:
         if record:
-            with self._ledger_lock():
-                self._append_event(ev)
-                self.dirty = True  # ledger changed in this process: pinned.md and the MEMORY.md mirror are stale
+            adding = ev.get("event") == "entry_add"
+            with self._ledger_lock(exclusive=adding, wait_s=15.0):   # longer: giving up would lose a rule
                 if os.stat(self.config.index_path).st_ino != self._inode:   # repaired by another process since
                     self._conn.close()
                     self._open()
+                if adding:
+                    self._free_id(ev["entry"])
+                self._append_event(ev)
+                self.dirty = True  # ledger changed in this process: pinned.md and the MEMORY.md mirror are stale
                 self._project(ev, record)
         else:
             self._project(ev, record)
+
+    def _free_id(self, entry: dict[str, Any]) -> None:
+        """Two processes can be handed the same id by ``next_id``; the second entry would replace the first."""
+        held = self.get_entry(entry["id"])
+        if held is not None and held.statement != entry["statement"]:
+            entry["id"] = self.next_id(entry["type"])
 
     def _project(self, ev: dict[str, Any], record: bool) -> None:
         kind = ev.get("event")
@@ -357,7 +415,7 @@ class LedgerStore:
             row = self._conn.execute("SELECT value FROM counters WHERE name=?", (entry_type,)).fetchone()
             n = (row[0] if row else 0) + 1
             # never collide with ids already present (e.g. after a rebuild)
-            while self.get_entry(f"{TYPE_PREFIX[entry_type]}-{n:04d}") is not None:
+            while self._conn.execute("SELECT 1 FROM entries WHERE id=?", (f"{TYPE_PREFIX[entry_type]}-{n:04d}",)).fetchone():
                 n += 1
             self._conn.execute("INSERT OR REPLACE INTO counters (name, value) VALUES (?,?)", (entry_type, n))
         return f"{TYPE_PREFIX[entry_type]}-{n:04d}"
@@ -366,7 +424,9 @@ class LedgerStore:
         problems = entry.validate()
         if problems:
             raise ValueError("; ".join(problems))
-        self._apply_event({"event": "entry_add", "entry": entry.to_dict()})
+        ev = {"event": "entry_add", "entry": entry.to_dict()}
+        self._apply_event(ev)
+        entry.id = ev["entry"]["id"]   # another process may have taken it meanwhile
         if embedding:
             self._upsert(entry, embedding)
         return entry
@@ -437,12 +497,12 @@ class LedgerStore:
             self._upsert(e, embedding)
 
     def get_entry(self, entry_id: str) -> Entry | None:
-        row = self._conn.execute("SELECT json FROM entries WHERE id=?", (entry_id,)).fetchone()
+        row = self._conn.execute("SELECT json FROM entries WHERE id=? AND status<>'unreadable'", (entry_id,)).fetchone()
         return Entry.from_dict(json.loads(row[0])) if row else None
 
     def entries(self, status: str | None = "active") -> list[Entry]:
         if status is None:
-            rows = self._conn.execute("SELECT json FROM entries ORDER BY id").fetchall()
+            rows = self._conn.execute("SELECT json FROM entries WHERE status<>'unreadable' ORDER BY id").fetchall()
         else:
             rows = self._conn.execute("SELECT json FROM entries WHERE status=? ORDER BY id", (status,)).fetchall()
         return [Entry.from_dict(json.loads(r[0])) for r in rows]

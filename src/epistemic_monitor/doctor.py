@@ -49,7 +49,7 @@ def _index_file(cfg: Config) -> tuple[bool | None, str]:
     conn = sqlite3.connect(cfg.index_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         verdict = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
-        rows = conn.execute("SELECT json FROM entries").fetchall()
+        rows = conn.execute("SELECT json FROM entries WHERE status<>'unreadable'").fetchall()
     finally:
         conn.close()
     for (raw,) in rows:
