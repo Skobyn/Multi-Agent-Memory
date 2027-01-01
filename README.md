@@ -208,6 +208,10 @@ produce a citation. Each session gets at most 5 denies, at most 5 consecutive de
 and the advisor is called at most once per 5 tool calls per entry. The deny message always cites the
 entry and offers the two ways forward: revise the change, or `SUPERSEDE <id>: <reason>`.
 
+**When the monitor itself breaks.** Hooks fail open, so a fault must not look like a quiet session. A damaged index is
+rebuilt from `ledger.jsonl`, a setting of the wrong type falls back to the config layer below, and you get one message per
+session and cause. `/ledger doctor` names the fault.
+
 Calibrate thresholds from your own sessions:
 
 ```bash

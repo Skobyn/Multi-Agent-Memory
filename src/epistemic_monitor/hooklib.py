@@ -102,6 +102,59 @@ def _install_term_handler() -> None:
         pass
 
 
+# hooks whose systemMessage reaches the user (async hooks' output is discarded)
+_NOTICE_EVENTS = ("session_start", "pre_tool_use", "post_tool_batch", "stop")
+
+
+def _problem_notice(event: str, payload: dict[str, Any], cfg: Config | None, store: LedgerStore | None,
+                    error: str | None) -> str | None:
+    """What is wrong with the monitor itself, for the user only: each cause once per session. Everything here fails
+    open, so without this a broken ledger or a typo in the config looks exactly like a session with no conflicts."""
+    problems: list[str] = []
+    if error:
+        what = ("this tool call was not checked against your rules" if event == "pre_tool_use"
+                else f"its {HOOK_EVENT_NAMES[event]} step did not finish")
+        problems.append(f"{what} ({' '.join(error.strip().splitlines()[-1].split())[:200]})")
+    problems += list(getattr(cfg, "problems", []) or []) + list(getattr(store, "problems", []) or [])
+    fresh = _unseen(problems, cfg, str(payload.get("session_id", "")))
+    if cfg is not None:
+        try:   # a repair is news once, whichever process made it
+            taken = cfg.repair_notice_path.with_name(f"repaired.{os.getpid()}.txt")
+            os.replace(cfg.repair_notice_path, taken)
+            fresh = taken.read_text(encoding="utf-8", errors="replace").splitlines() + fresh
+            taken.unlink()
+        except OSError:
+            pass
+    if not fresh:
+        return None
+    return ("Epistemic monitor: " + "; ".join(fresh[:6]) + ". Run `/ledger doctor` for details.")[:4000]
+
+
+def _unseen(problems: list[str], cfg: Config | None, sid: str) -> list[str]:
+    """The problems this session has not been told about. Kept in a file, because index.db may be what is broken."""
+    problems = list(dict.fromkeys(problems))
+    if not problems or cfg is None:
+        return problems
+    path = cfg.data_dir / "problems_told.json"
+    try:
+        told = json.loads(path.read_text(encoding="utf-8"))
+        told = told if isinstance(told, dict) else {}
+    except (OSError, ValueError):
+        told = {}
+    mine = told.pop(sid, None)
+    mine = [str(x) for x in mine] if isinstance(mine, list) else []
+    fresh = [p for p in problems if p[:300] not in mine]
+    if fresh:
+        told[sid] = (mine + [p[:300] for p in fresh])[-50:]
+        try:
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(dict(list(told.items())[-50:])), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass   # it will be said again, which beats not at all
+    return fresh
+
+
 def run(event: str, handler: Handler, payload: dict[str, Any] | None = None, stdout=None) -> int:
     """Execute a hook handler with full error containment. Exit code is always 0:
     the monitor must never be the reason a session fails."""
@@ -146,6 +199,14 @@ def run(event: str, handler: Handler, payload: dict[str, Any] | None = None, std
             store.close()
         elif error:
             sys.stderr.write(f"epistemic-monitor {event}: {error}\n")
+    if event in _NOTICE_EVENTS:
+        try:
+            note = _problem_notice(event, payload, cfg, store, error)
+        except Exception:  # noqa: BLE001 - the notice must not cost the decision above
+            note = None
+        if note:
+            output = dict(output or {})
+            output["systemMessage"] = ((str(output["systemMessage"]) + "\n") if output.get("systemMessage") else "") + note
     if output:
         out_stream.write(json.dumps(output))
         out_stream.flush()

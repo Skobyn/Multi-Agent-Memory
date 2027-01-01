@@ -91,10 +91,12 @@ class Entry:
         d = dict(d)
         scope = d.get("scope") or {}
         prov = d.get("provenance") or {}
+        if not all(isinstance(d[k], str) for k in ("id", "type", "statement")):
+            raise TypeError("id, type and statement must be text")
         return cls(
-            id=d["id"], type=d["type"], statement=d["statement"], rationale=d.get("rationale", ""),
+            id=d["id"], type=d["type"], statement=d["statement"], rationale=str(d.get("rationale") or ""),
             scope=Scope(**{k: list(scope.get(k, [])) for k in ("paths", "tools", "topics")}),
-            falsifiers=list(d.get("falsifiers", [])), anchors=list(d.get("anchors", [])),
+            falsifiers=[f for f in d.get("falsifiers", []) if isinstance(f, dict)], anchors=list(d.get("anchors", [])),
             provenance=Provenance(**{k: prov[k] for k in prov if k in Provenance.__dataclass_fields__}),
             status=d.get("status", "active"), supersedes=list(d.get("supersedes", [])),
             superseded_by=d.get("superseded_by"), depends_on=list(d.get("depends_on", [])),

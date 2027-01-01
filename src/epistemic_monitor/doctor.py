@@ -3,13 +3,16 @@ providers work before trusting the gate to a session. Prints one line per check;
 required check fails (the decision model and the advisor; the extractor and embeddings warn only)."""
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import sys
 import time
 from typing import Any
 
 from . import __version__
 from .config import Config, load_config
+from .schema import Entry
 
 KEY_VARS = ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 
@@ -24,6 +27,39 @@ def _timed(fn):
     return out, int((time.monotonic() - t0) * 1000)
 
 
+def _ledger_file(cfg: Config) -> tuple[bool | None, str]:
+    """Reads ledger.jsonl directly: opening the store would repair the index, and doctor only reports."""
+    if not cfg.ledger_path.exists():
+        return None, "no ledger.jsonl yet"
+    total = bad = 0
+    with open(cfg.ledger_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.strip():
+                total += 1
+                try:
+                    bad += not isinstance(json.loads(line), dict)
+                except ValueError:
+                    bad += 1
+    return bad == 0, f"{total} events" + (f", {bad} of them unreadable (skipped)" if bad else "")
+
+
+def _index_file(cfg: Config) -> tuple[bool | None, str]:
+    if not cfg.index_path.exists():
+        return None, "no index.db yet"
+    conn = sqlite3.connect(cfg.index_path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        verdict = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+        rows = conn.execute("SELECT json FROM entries WHERE status<>'unreadable'").fetchall()
+    finally:
+        conn.close()
+    for (raw,) in rows:
+        try:
+            Entry.from_dict(json.loads(raw))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False, "holds an unreadable entry; the next hook rebuilds it from ledger.jsonl"
+    return verdict == "ok", f"{len(rows)} entries" if verdict == "ok" else f"damaged: {verdict}"
+
+
 def run_checks(cfg: Config) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
 
@@ -32,6 +68,14 @@ def run_checks(cfg: Config) -> list[dict[str, Any]]:
 
     add("python", sys.version_info >= (3, 10), f"{sys.version.split()[0]}")
     add("data dir", True, str(cfg.data_dir), required=False)
+    for problem in cfg.problems:
+        add("config", False, problem)
+    for name, check in (("ledger", _ledger_file), ("index", _index_file)):
+        try:
+            ok, detail = check(cfg)
+        except (OSError, ValueError, sqlite3.Error) as e:
+            ok, detail = False, f"{type(e).__name__}: {str(e)[:160]}"
+        add(name, ok, detail)
     present = {k: _mask(os.environ[k]) for k in KEY_VARS if os.environ.get(k)}
     add("keys in environment", None, ", ".join(f"{k}={v}" for k, v in present.items()) or "none (a proxy or the CLI's own sign-in may still serve the calls)", required=False)
 
