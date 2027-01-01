@@ -18,9 +18,21 @@ try:
 except Exception as e:  # noqa: BLE001 - a hook that cannot load lets every call through, so the user must hear it
     if sys.argv[1:2] != ["hook"]:
         raise
+    import hashlib
     import json
+    import tempfile
     sys.stderr.write("epistemic-monitor: %s: %s\n" % (type(e).__name__, e))
-    if sys.argv[2:3] and sys.argv[2] in ("session_start", "pre_tool_use"):
+    told = False
+    try:   # once per session
+        sid = json.loads(sys.stdin.read()).get("session_id", "")
+        mark = "epistemic-monitor-%d-%s" % (os.getuid(), hashlib.sha256(str(sid).encode("utf-8", "replace")).hexdigest()[:16])
+        if sys.argv[2:3] and sys.argv[2] in ("session_start", "pre_tool_use"):
+            os.close(os.open(os.path.join(tempfile.gettempdir(), mark), os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        told = True
+    except Exception:  # noqa: BLE001
+        pass
+    if not told and sys.argv[2:3] and sys.argv[2] in ("session_start", "pre_tool_use"):
         why = "%s: %s" % (type(e).__name__, str(e)[:200])
         if sys.version_info < (3, 10):
             why = "it needs Python 3.10 or later and python3 is %d.%d" % sys.version_info[:2]

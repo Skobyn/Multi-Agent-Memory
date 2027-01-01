@@ -75,7 +75,7 @@ class Change:
         return self.tool == "Bash" and classify(self.command).verdict == WRITES_SOURCE
 
     def fingerprint(self) -> str:
-        return hashlib.sha1(f"{self.tool}|{self.path}|{self.text[:4000]}".encode()).hexdigest()[:12]
+        return hashlib.sha1(f"{self.tool}|{self.path}|{self.text[:4000]}".encode("utf-8", "replace")).hexdigest()[:12]
 
 
 @dataclass

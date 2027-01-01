@@ -108,7 +108,7 @@ def test_file_stays_under_the_limit_and_counts_what_it_left_out(cfg, store, md, 
 def test_no_room_means_no_block_and_an_old_one_is_removed(cfg, store, md):
     notes = "".join(f"- note {i}\n" for i in range(170))
     make_entry(store)
-    md.write_text(notes + f"\n{START}\nold rule\n{END}\n")
+    md.write_text(notes + f"\n{START}\n- **D-0001** [decision, user]: old rule\n{END}\n")
     hooks.write_pinned(cfg, store)
     assert START not in md.read_text() and "old rule" not in md.read_text()
     assert md.read_text().count("- note") == 170
@@ -140,3 +140,14 @@ def test_no_entries_means_no_block(cfg, store, md):
     md.write_text("NOTE-A\n")
     hooks.write_pinned(cfg, store)
     assert md.read_text() == "NOTE-A\n"
+
+
+@pytest.mark.parametrize("text", [
+    f"NOTE-A\n{START}\n- **D-0001** [decision, user]: Use X.\nNOTE-B\n{END}\nNOTE-C\n",   # added above a marker it cannot see
+    f"NOTE-A\n```\n{START}\n- **D-0001** [decision, user]: NOTE-B\n{END}\n```\nNOTE-C\n",
+    f"NOTE-A\n~~~md\n## Active decisions (epistemic monitor)\n- **D-0001** [decision, user]: NOTE-B\n~~~\nNOTE-C\n",
+], ids=["note inside the block", "fenced block", "fenced heading"])
+def test_notes_in_or_quoting_a_block_survive(cfg, store, md, text):
+    out = _write(cfg, store, md, text)
+    assert all(n in out for n in NOTES) and out.count("Use library number 2") == 1
+    assert "Use X." not in out

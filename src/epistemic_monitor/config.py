@@ -163,7 +163,13 @@ def _checked(got: dict, want: dict, problems: list[str], at: str = "", source: s
                             out[k][extra] = _number(v[extra])
                 continue
             kind = "an object"
+        elif k == "provider" and (v is None or v is False):   # "off" in YAML terms: never the default, which may call out
+            out[k] = "none"
+            continue
         elif isinstance(d, bool):
+            if v is None:   # null has always read as off
+                out[k] = False
+                continue
             if isinstance(v, bool) or (type(v) is int and v in (0, 1)):
                 continue
             kind = "true or false"

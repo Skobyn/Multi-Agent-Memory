@@ -95,7 +95,7 @@ def test_the_rule_still_holds_and_the_user_hears_once(ruled, fault):
     assert denied(first) and denied(second)
     assert first["systemMessage"].startswith("Epistemic monitor: ") and "/ledger doctor" in first["systemMessage"]
     assert "systemMessage" not in second
-    assert "systemMessage" not in first["hookSpecificOutput"].get("permissionDecisionReason", "")
+    assert "/ledger doctor" not in first["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_healthy_monitor_says_nothing(ruled):
@@ -157,7 +157,7 @@ def test_repair_keeps_the_damaged_file_and_counts_bad_lines(ruled):
     garble(ruled)
     out = hook("session_start", {"session_id": "s1", "cwd": str(ruled.cwd), "source": "startup"})
     assert "3 unreadable line(s)" in out["systemMessage"] and "src/legacy" in out["hookSpecificOutput"]["additionalContext"]
-    assert (ruled.data_dir / "index.db.corrupt").read_bytes().startswith(b"garbage")
+    assert next(ruled.data_dir.glob("index.db.corrupt-*")).read_bytes().startswith(b"garbage")
 
 
 def test_a_revoked_rule_stays_revoked_after_a_repair(ruled):
@@ -175,18 +175,130 @@ def test_repair_by_a_background_worker_is_reported_by_the_next_hook(ruled):
     assert "systemMessage" not in hook("pre_tool_use", write(ruled, sid="s2"))
 
 
+def add(cfg, n, **kw):
+    s = LedgerStore(cfg)
+    for i in range(n):
+        make_entry(s, statement=f"Use library number {i}.", **kw)
+    s.close()
+
+
+def page_of(cfg, name):
+    db = sqlite3.connect(cfg.index_path)
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    root = db.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+    return (root - 1) * size, size
+
+
+def smash(cfg, name):
+    at, size = page_of(cfg, name)
+    with open(cfg.index_path, "r+b") as fh:
+        fh.seek(at)
+        fh.write(b"\xff" * size)
+
+
+@pytest.mark.parametrize("name", ["session_state", "sqlite_autoindex_session_state_1", "sqlite_autoindex_entries_1", "entries"])
+def test_damage_to_any_table_is_repaired(ruled, name):
+    hook("pre_tool_use", write(ruled, path="ok.py"))
+    smash(ruled, name)
+    out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and "rebuilt" in out["systemMessage"]
+
+
+def test_state_that_is_not_json_reads_as_unset(ruled):
+    hook("pre_tool_use", write(ruled, path="ok.py"))
+    sql(ruled, "UPDATE session_state SET value='{bad'")
+    assert denied(hook("pre_tool_use", write(ruled)))
+
+
+def test_text_that_is_not_utf8_is_repaired(ruled):
+    sql(ruled, "UPDATE entries SET json=CAST(X'7BFF' AS TEXT)")
+    out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and "C-0001" in out["systemMessage"]
+
+
 @pytest.mark.parametrize("ledger", [None, b""], ids=["missing", "empty"])
 def test_good_rows_are_not_wiped_when_the_log_cannot_replace_them(ruled, ledger):
-    s = LedgerStore(ruled)
-    make_entry(s, statement="Use PostgreSQL.")
-    s.close()
+    add(ruled, 1)
     sql(ruled, "UPDATE entries SET json='{bad' WHERE id='D-0001'")
     ruled.ledger_path.unlink() if ledger is None else ruled.ledger_path.write_bytes(ledger)
-    out = hook("pre_tool_use", write(ruled))
-    assert "was not checked" in out["systemMessage"]
+    assert "was not checked" in hook("pre_tool_use", write(ruled))["systemMessage"]
     db = sqlite3.connect(ruled.index_path)
     assert db.execute("SELECT count(*) FROM entries").fetchone()[0] == 2
     db.close()
+
+
+def test_entries_only_the_damaged_file_holds_are_carried_over(ruled):
+    ruled.ledger_path.write_bytes(b"")
+    hook("pre_tool_use", write(ruled, path="ok.py"))
+    smash(ruled, "session_state")
+    out = hook("pre_tool_use", write(ruled))
+    assert denied(out) and "1 of them found only in the damaged file" in out["systemMessage"]
+
+
+def test_row_repair_touches_only_the_bad_row(ruled):
+    add(ruled, 2)
+    s = LedgerStore(ruled)
+    s.set_embedding("D-0001", [1.0, 0.0])
+    s.retire("D-0002", "done", by="user")
+    s.close()
+    raw = ruled.ledger_path.read_bytes().splitlines(keepends=True)
+    ruled.ledger_path.write_bytes(b"".join(raw[:-1]) + raw[-1][:20] + b"\n")   # the retirement is no longer readable
+    sql(ruled, "UPDATE entries SET json='{bad' WHERE id='C-0001'")
+    assert denied(hook("pre_tool_use", write(ruled)))
+    s = LedgerStore(ruled)
+    assert s.get_entry("D-0002").status == "retired" and s.search_vector([1.0, 0.0])
+    s.close()
+
+
+def test_an_interrupted_rebuild_leaves_nothing_half_done(ruled, monkeypatch):
+    add(ruled, 20)
+    s = LedgerStore(ruled)
+    real, calls = LedgerStore._upsert, []
+
+    def dies(self, *a, **k):
+        calls.append(1)
+        if len(calls) > 5:
+            raise KeyboardInterrupt
+        return real(self, *a, **k)
+    monkeypatch.setattr(LedgerStore, "_upsert", dies)
+    with pytest.raises(KeyboardInterrupt):
+        s.rebuild_from_events()
+    s.close()
+    monkeypatch.setattr(LedgerStore, "_upsert", real)
+    s = LedgerStore(ruled)
+    assert s.count_entries() == 21
+    s.close()
+
+
+def test_a_rule_recorded_by_a_process_that_was_open_during_the_repair_is_kept(ruled):
+    worker = LedgerStore(ruled)
+    smash(ruled, "session_state")
+    LedgerStore(ruled).close()
+    make_entry(worker, type="constraint", statement="Never edit b.py.", falsifiers=[{"kind": "path_glob_forbidden", "glob": "b.py"}])
+    worker.close()
+    assert denied(hook("pre_tool_use", write(ruled, path="b.py")))
+
+
+def test_null_still_means_off(ruled, monkeypatch):
+    config('{"gate": {"enforce": null}, "advisor": {"provider": null}}')(ruled)
+    monkeypatch.setenv("EPISTEMIC_EMBEDDINGS_PROVIDER", "false")
+    monkeypatch.delenv("EPISTEMIC_ADVISOR_PROVIDER")
+    c = load_config(ruled.cwd)
+    assert c.get("gate", "enforce") is False and not c.problems
+    assert c.get("advisor", "provider") == c.get("embeddings", "provider") == "none"
+
+
+def test_an_odd_repair_notice_does_not_cost_the_deny(ruled):
+    ruled.repair_notice_path.write_bytes(b"\xff\n")
+    assert denied(hook("pre_tool_use", write(ruled)))
+
+
+def test_a_lone_surrogate_in_the_content_does_not_skip_the_gate(ruled):
+    p = write(ruled)
+    p["tool_input"]["content"] = "\ud800"
+    assert denied(hook("pre_tool_use", p))
 
 
 @pytest.mark.parametrize("f", [{"kind": "diff_regex_forbidden", "pattern": None}, "text",
@@ -233,13 +345,15 @@ def test_concurrent_hooks_repair_once_and_all_deny(ruled):
     assert sum("rebuilt" in o.get("systemMessage", "") for o in outs) == 1
 
 
-def test_a_plugin_that_cannot_load_says_so(ruled, tmp_path):
+def test_a_plugin_that_cannot_load_says_so(ruled, tmp_path, monkeypatch):
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
     broken = tmp_path / "plugin"
     shutil.copytree(ROOT / "bin", broken / "bin")
     shutil.copytree(ROOT / "src", broken / "src", ignore=shutil.ignore_patterns("__pycache__"))
     with open(broken / "src/epistemic_monitor/hooks.py", "a") as fh:
         fh.write("\nfrom .gate import _gone\n")
-    for event, heard in (("session_start", True), ("pre_tool_use", True), ("stop", False)):
+    for event, heard in (("stop", False), ("pre_tool_use", True), ("session_start", False), ("pre_tool_use", False)):
         p = _spawn(broken, ruled, event)
         out, err = p.stdout.read(), p.stderr.read()
         p.stdout.close()

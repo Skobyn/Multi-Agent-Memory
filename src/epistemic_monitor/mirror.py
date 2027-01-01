@@ -4,8 +4,8 @@ The file belongs to the user and to Claude, who both edit it; only the block is 
 comments before it loads the file, so an agent that rewrites the index from what it was shown drops our markers
 without knowing they exist (review 2027-01-01, idea B). Hence:
 
-- a marker counts only as a whole line, and only a start line closed by the next end line is a block;
-- anything else that is removed must be a line in the monitor's own rendered format. Other text is never touched;
+- a marker counts only as a whole line outside a code fence;
+- only lines in the monitor's own rendered format are ever removed, inside the block as well. Other lines stay;
 - the whole file stays well under the load limit (200 lines or 25 KB): a block that does not fit says what it left
   out, and one with no room for a single entry is not written.
 
@@ -31,31 +31,58 @@ def _key(line: str) -> str:
     return line.strip("\r \t")
 
 
-def strip_block(text: str) -> str:
-    """``text`` without the monitor's block(s), leftovers of a damaged one included."""
-    lines = text.split("\n")
-    drop: set[int] = set()
-    start: int | None = None
+def _fenced(lines: list[str]) -> set[int]:
+    """Lines inside a closed Markdown code fence: a block quoted there is the user's example, not ours."""
+    out: set[int] = set()
+    open_at, mark = None, ""
     for i, line in enumerate(lines):
-        k = _key(line)
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r"))
+        if open_at is None:
+            if m:
+                open_at, mark = i, m.group(1)
+        elif m and m.group(1).startswith(mark) and not m.group(2).strip():
+            out.update(range(open_at, i + 1))
+            open_at = None
+    return out
+
+
+def strip_block(text: str) -> str:
+    """``text`` without the monitor's block(s), leftovers of a damaged one included. Inside a block too, only lines in
+    the monitor's own format go: Claude does not see the markers and may have added a note there."""
+    lines = text.split("\n")
+    fenced = _fenced(lines)
+    live = [i for i in range(len(lines)) if i not in fenced]
+
+    def frame(i: int) -> bool:
+        return _key(lines[i]) in (START, END, _HEADING) or lines[i].startswith(_PREAMBLE)
+
+    def row(i: int) -> bool:
+        return bool(_ENTRY.match(lines[i]) or _COUNT.match(lines[i]))
+
+    inside: set[int] = set()
+    start: int | None = None
+    for i in live:
+        k = _key(lines[i])
         if k == START:
-            start = i   # a start inside an unclosed one: what lies between them may be the user's
+            start = i
         elif k == END and start is not None:
-            drop.update(range(start, i + 1))
+            inside.update(j for j in live if start <= j <= i)
             start = None
-    rest = [i for i in range(len(lines)) if i not in drop]
-    ours = {i for i in rest if _key(lines[i]) in (START, END, _HEADING) or lines[i].startswith(_PREAMBLE)}
-    if ours:   # a damaged block: its entry lines go too, or a superseded rule would stay there as binding
-        drop |= ours | {i for i in rest if _ENTRY.match(lines[i]) or _COUNT.match(lines[i])}
+    damaged = any(frame(i) for i in live if i not in inside)
+    # a damaged block: its entry lines go wherever they are, or a superseded rule would stay there as binding
+    drop = {i for i in live if frame(i) or (row(i) and (damaged or i in inside))}
     if not drop:
         return text
     out: list[str] = []
+    after_drop = False
     for i, line in enumerate(lines):
         if i in drop:
-            continue
-        if i - 1 in drop and not _key(line) and out and not _key(out[-1]):
-            continue   # the blank line that set the removed block apart
-        out.append(line)
+            after_drop = True
+        elif after_drop and not _key(line) and (not out or not _key(out[-1])):
+            continue   # blank lines that belonged to the block or set it apart
+        else:
+            after_drop = after_drop and not _key(line)
+            out.append(line)
     return "\n".join(out)
 
 

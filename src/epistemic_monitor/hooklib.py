@@ -121,7 +121,7 @@ def _problem_notice(event: str, payload: dict[str, Any], cfg: Config | None, sto
         try:   # a repair is news once, whichever process made it
             taken = cfg.repair_notice_path.with_name(f"repaired.{os.getpid()}.txt")
             os.replace(cfg.repair_notice_path, taken)
-            fresh = taken.read_text(encoding="utf-8").splitlines() + fresh
+            fresh = taken.read_text(encoding="utf-8", errors="replace").splitlines() + fresh
             taken.unlink()
         except OSError:
             pass
@@ -200,7 +200,10 @@ def run(event: str, handler: Handler, payload: dict[str, Any] | None = None, std
         elif error:
             sys.stderr.write(f"epistemic-monitor {event}: {error}\n")
     if event in _NOTICE_EVENTS:
-        note = _problem_notice(event, payload, cfg, store, error)
+        try:
+            note = _problem_notice(event, payload, cfg, store, error)
+        except Exception:  # noqa: BLE001 - the notice must not cost the decision above
+            note = None
         if note:
             output = dict(output or {})
             output["systemMessage"] = ((str(output["systemMessage"]) + "\n") if output.get("systemMessage") else "") + note
