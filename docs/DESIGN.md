@@ -876,3 +876,13 @@ settings file that touches hooks or `EPISTEMIC_*` gets an advisory and a user-fa
 as `monitor_tamper`. A per-project fingerprint of the merged config is checked at SessionStart and before every
 gated call, and the user is told once which keys changed. Deny citations keep stored text on one line and tag
 unverified user quotes.
+
+## Addendum (2027-01-02): moved paths, withdrawn rules
+
+From `docs/RESEARCH-2027-01-02.md` (2612.11614, 2612.50241, 2612.49782). `scopewatch.py` records, per user-authority rule, whether
+each literal path prefix has tracked files (when the rule is extracted, at SessionStart and at Stop). When one goes from some to none the
+user gets a `systemMessage`, and the agent a note at each SessionStart. It never changes an entry or a verdict
+(`scope_watch.enabled`, `scope_watch.time_budget_s`). `stale_summary.py`: PostCompact scores rules the user withdrew during this
+conversation against the summary, and `SessionStart[compact|resume]` lists those still stated (`audit.withdrawn_check`,
+`audit.withdrawn_threshold`). Never in `pinned.md`, the MEMORY.md mirror, or a subagent pin. The extractor no longer treats
+a user turn older than a revocation as a restatement of the revoked rule. `retire` sets `valid_to`.

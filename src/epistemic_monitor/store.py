@@ -169,6 +169,7 @@ class LedgerStore:
                 d["status"] = ev["status"]
                 if ev["status"] == "retired":
                     d["revoked_by"] = ev.get("by")
+                    d["valid_to"] = d.get("valid_to") or ev.get("ts") or now_iso()   # it stopped applying once
                 self._upsert(Entry.from_dict(d))
 
     # ------------------------------------------------------------------ entries

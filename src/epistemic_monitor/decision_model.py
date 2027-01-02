@@ -100,7 +100,10 @@ class TypeSafeDecisionModel:
             except urllib.error.HTTPError as e:
                 if e.code in (429, 529) and attempt < self.max_retries:
                     ra = e.headers.get("retry-after") if e.headers else None
-                    time.sleep(float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay)
+                    wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
+                    if wait > 5:   # longer than a hook can wait; a sleeping pool thread also keeps the hook from exiting
+                        raise DecisionModelError(f"HTTP {e.code}: retry after {wait:.0f} s") from e
+                    time.sleep(wait)
                     attempt, delay = attempt + 1, delay * 2
                     continue
                 detail = e.read().decode(errors="replace")[:300] if hasattr(e, "read") else ""

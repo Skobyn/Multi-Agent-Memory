@@ -72,10 +72,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     },
     # Premise drift (MemTrace-style validity check): off by default; agent/summary premises only.
     "drift": {"enabled": False, "time_budget_s": 0.2, "max_paths": 10},
+    "scope_watch": {"enabled": True, "time_budget_s": 0.5},
     "pinning": {"max_entries": 25, "max_chars": 10000, "mirror_memory_md": True},
     "audit": {
         "entailment_check": True, "entailment_threshold": 0.5, "entailment_time_budget_s": 10,
         "behavior_watch": True, "behavior_watch_batches": 3, "behavior_watch_threshold": 0.6,
+        "withdrawn_check": True, "withdrawn_threshold": 0.7,
     },
     "extraction": {
         "incremental": True, "dedup_cosine": 0.92, "min_confidence": 0.5,

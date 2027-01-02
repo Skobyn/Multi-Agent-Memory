@@ -169,6 +169,13 @@ def chunk_turns(turns: list[Turn], max_chars: int) -> list[list[Turn]]:
     return chunks
 
 
+def _replayed(evidence: str, tomb: Entry, turns: list[Turn]) -> bool:
+    """The quote is the utterance the revoked entry came from, read again: every turn it matches predates the revocation."""
+    quoted = [t for t in turns if evidence_supported(evidence, [t.text])]
+    return bool(quoted) and all(t.timestamp and t.timestamp[:19] < (tomb.valid_to or "")[:19]
+                                and evidence_supported(tomb.evidence, [t.text]) for t in quoted)
+
+
 def _normalize(s: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9 ]+", " ", s.lower()).split())
 
@@ -297,7 +304,8 @@ class Extractor:
                         # evidence matching only text the user did not write is not the user's (review 2026-11-19:
                         # a GitHub comment became a user constraint)
                         forged_label_texts(chunk) + third_party,
-                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external)
+                        [t.text for t in chunk if t.kind == KIND_ASSISTANT_TEXT and t.text], external,
+                        [t for t in chunk if t.is_human])
         return result
 
     def run_incremental(self, prompt_text: str, prev_assistant_text: str, session_id: str,
@@ -314,7 +322,8 @@ class Extractor:
     # ------------------------------------------------------------------ private
     def _apply(self, data: dict, active: list[Entry], session_id: str, has_user_turn: bool, result: ExtractionResult,
                user_texts: list[str] | None = None, forged_texts: list[str] | None = None,
-               assistant_texts: list[str] | None = None, third_party: list[str] | None = None) -> None:
+               assistant_texts: list[str] | None = None, third_party: list[str] | None = None,
+               human_turns: list[Turn] | None = None) -> None:
         """``third_party``: text in this chunk the user did not write (external events, harness-delivered turns).
         When there is any, a claimed user quote too short to judge is not enough for user authority."""
         third_party = [t for t in third_party or [] if t.strip()]
@@ -363,11 +372,18 @@ class Extractor:
             # resurrection guard: active-only dedup cannot see revoked entries, so a decision the user reversed can
             # come back with a new id when a compaction summary keeps it and the agent restates it
             # (transparent-compact, 2610.20116). Only the user may re-make it, in words found in a user turn.
+            # Reading the user's old turn again (every compaction does, for turns the watermark has not passed) is not
+            # the user saying it again: a rule retired from the CLI or another session came straight back.
             tomb = self._revoked_match(statement)
-            if tomb is not None and (source != "user" or (
+            replay = self._replayed_revoked(statement, str(c.get("evidence", "")), human_turns or []) if source == "user" else None
+            tomb = replay or tomb
+            if tomb is not None and (replay is not None or source != "user" or (
                     user_texts and evidence_supported(str(c.get("evidence", "")), user_texts) is False)):
                 self.store.log_intervention({"kind": "resurrection_blocked", "entry": tomb.id, "statement": statement[:120],
-                                             "claimed_source": source, "session_id": session_id})
+                                             "claimed_source": source, "replay": replay is not None, "session_id": session_id})
+                if source == "user" and replay is None:
+                    # perhaps the user did say it again and the quote came out wrong: do not call it withdrawn later
+                    self.store.set_state("_project", f"restated:{tomb.id}", now_iso())
                 result.resurrection_blocked += 1
                 continue
             evidence_check: bool | None = None
@@ -425,6 +441,12 @@ class Extractor:
                 result.rejected += 1
                 result.errors.append(f"{entry.id}: {e}")
                 continue
+            if self.store.config.get("scope_watch", "enabled", True):
+                try:
+                    from . import scopewatch
+                    scopewatch.baseline(self.store, self.store.config.cwd, entry)
+                except Exception:  # noqa: BLE001 - the rule is recorded; a missing baseline is made at the next Stop
+                    pass
             self.store.log_intervention({"kind": "extracted", "entry": entry.id, "type": etype, "source": source,
                                          "confidence": conf, "session_id": session_id, "evidence": evidence[:200],
                                          "evidence_check": evidence_check})
@@ -496,6 +518,18 @@ class Extractor:
         if not hits or hits[0][1] < self.dedup_cosine:
             return False
         return not statement or has_negation(hits[0][0].statement) == has_negation(statement)
+
+    def _replayed_revoked(self, statement: str, evidence: str, turns: list[Turn]) -> Entry | None:
+        """The revoked entry that came from this very quote, when no turn after the revocation says it again. The
+        words of the statement are matched loosely: each pass phrases the same quote a little differently. They are
+        still matched, since one sentence can hold two rules and only one may have been revoked."""
+        words, neg, quote = set(_tokens(statement)), has_negation(statement), " ".join(_tokens(evidence))
+        for e in self.store.revoked_by_user():
+            ow, old = set(_tokens(e.statement)), " ".join(_tokens(e.evidence))
+            if (quote and old and (quote in old or old in quote) and has_negation(e.statement) == neg
+                    and len(words & ow) / max(1, len(words | ow)) >= 0.5 and _replayed(evidence, e, turns)):
+                return e
+        return None
 
     def _revoked_match(self, statement: str) -> Entry | None:
         """The user-revoked entry this statement restates, if any: same normalized text, or a word-set paraphrase
