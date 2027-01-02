@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import authority, background, hooklib, selfguard
+from . import authority, background, hooklib, scopewatch, selfguard, stale_summary
 from .audit import behavior_watch, dropped_by_entailment, entailment_audit, stale_resurrected_candidates
 from .config import Config
 from .decision_model import make_decision_model
@@ -421,6 +421,7 @@ def pre_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dic
 
 def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     """Anchor audit, entailment audit, and pin block (DESIGN §7 steps 1–3)."""
+    started = time.monotonic()
     sid = _session(payload)
     summary = str(payload.get("compact_summary") or "")
     active = store.active_entries()
@@ -434,6 +435,7 @@ def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
             dropped_anchor.add(e.id)
     scores: dict[str, float | None] = {}
     dropped_ent: set[str] = set()
+    dm = None
     if active and summary and cfg.get("audit", "entailment_check", True):
         dm = _dm_for(cfg, store)
         if dm is not None:
@@ -443,10 +445,19 @@ def post_compact(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> di
     dropped = dropped_anchor | dropped_ent
     audited = {e.id for e in active if e.anchors or scores.get(e.id) is not None}
     pinned = write_pinned(cfg, store, dropped)
+    still_stated: dict[str, float] = {}
+    if cfg.get("audit", "withdrawn_check", True):
+        try:   # after the pin is on disk, and inside the hook's 15 s: this section is an extra
+            still_stated = stale_summary.record(store, sid, payload, summary, lambda: dm or _dm_for(cfg, store),
+                                            float(cfg.get("audit", "withdrawn_threshold", 0.7)),
+                                            min(3.0, 12.0 - (time.monotonic() - started)))
+        except Exception as e:  # noqa: BLE001
+            store.log_intervention({"kind": "withdrawn_error", "error": str(e)[:200], "session_id": sid})
     stale = stale_resurrected_candidates(store.entries("superseded"), active, summary,
                                          int(cfg.get("audit", "stale_check_limit", 5)))
     store.log_intervention({
-        "kind": "compaction_audit", "stale_resurrected_candidate": stale, "session_id": sid, "trigger": payload.get("trigger"),
+        "kind": "compaction_audit", "stale_resurrected_candidate": stale,
+        "withdrawn_still_stated": {k: round(v, 3) for k, v in still_stated.items()}, "session_id": sid, "trigger": payload.get("trigger"),
         "active": len(active), "audited": len(audited), "dropped": sorted(dropped),
         "dropped_by_anchor": sorted(dropped_anchor), "dropped_by_entailment": sorted(dropped_ent),
         "entailment_scores": {k: (round(v, 3) if v is not None else None) for k, v in scores.items()},
@@ -691,7 +702,7 @@ def post_tool_batch(payload: dict[str, Any], cfg: Config, store: LedgerStore) ->
     return output
 
 
-def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
+def _stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     sid = _session(payload)
     last = str(payload.get("last_assistant_message") or "")
     applied = _apply_supersede_lines(last, "agent", store, sid)
@@ -777,11 +788,50 @@ def _with_notes(event: str, output: dict[str, Any] | None, agent_note: str | Non
     return out
 
 
+def _with_section(output: dict[str, Any] | None, section: str | None) -> dict[str, Any] | None:
+    """Append a section to the session-start context, whole or not at all: it must not push rules out of a full one."""
+    have = str(((output or {}).get("hookSpecificOutput") or {}).get("additionalContext") or "")
+    if not section or len(have) + len(section) + 2 > 10000:
+        return output
+    return _with_notes("session_start", output, section, None)
+
+
+def _with_scope_watch(event: str, payload: dict[str, Any], cfg: Config, store: LedgerStore,
+                      output: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Tell the user when a path named by one of their rules has lost all its files (scopewatch.py). The agent is told
+    at session start only: at Stop, agent context would make it run another turn."""
+    if not cfg.get("scope_watch", "enabled", True):
+        return output
+    try:
+        new, gone, state = scopewatch.check(store, cfg.cwd, float(cfg.get("scope_watch", "time_budget_s", 0.5)))
+        out = _with_notes(event, output, None, scopewatch.user_notice(new, store.active_entries()))
+        if event == "session_start":
+            out = _with_section(out, scopewatch.agent_note(gone))
+        if new:
+            store.log_intervention({"kind": "scope_gone", "event": event, "session_id": _session(payload),
+                                    "paths": [[e.id, p] for e, p in new]})
+        scopewatch.commit(store, state)
+        return out
+    except Exception as e:  # noqa: BLE001 - a notice must never cost the briefing or the turn check
+        store.log_intervention({"kind": "scope_watch_error", "event": event, "error": str(e)[:200]})
+        return output
+
+
 def session_start(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
     notice, state = _config_notice(cfg, store, _session(payload))
     out = _with_notes("session_start", _session_start(payload, cfg, store), None, notice)
     selfguard.commit(store, state)
-    return out
+    if payload.get("source") in ("compact", "resume") and cfg.get("audit", "withdrawn_check", True):
+        # resume too: Claude Code keeps the summary in the conversation but not what this hook added after it
+        try:
+            out = _with_section(out, stale_summary.section(store, _session(payload)))
+        except Exception as e:  # noqa: BLE001
+            store.log_intervention({"kind": "withdrawn_error", "error": str(e)[:200], "session_id": _session(payload)})
+    return _with_scope_watch("session_start", payload, cfg, store, out)
+
+
+def stop(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
+    return _with_scope_watch("stop", payload, cfg, store, _stop(payload, cfg, store))
 
 
 def pre_tool_use(payload: dict[str, Any], cfg: Config, store: LedgerStore) -> dict[str, Any] | None:
